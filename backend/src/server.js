@@ -4,11 +4,12 @@ import dotenv from 'dotenv';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { engineerContext } from './services/context-engine.js';
 import { registerTrustRoutes } from './routes/trust.js';
 import { registerOllamaRoutes } from './routes/ollama.js';
 
-dotenv.config();
+dotenv.config({ path: process.env.CONTEXTODIAN_ENV_PATH || fileURLToPath(new URL('../../.env', import.meta.url)) });
 const key = process.env.CONTEXTODIAN_API_KEY;
 if (!key || key.length < 24 || key.startsWith('replace-')) throw Error('Set a strong CONTEXTODIAN_API_KEY (24+ characters)');
 const dir = process.env.DATA_DIR || './data';

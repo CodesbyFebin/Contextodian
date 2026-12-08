@@ -79,3 +79,22 @@ Run without installing any additional CLI dependencies:
 
     node cli/contextodian.mjs --task "Explain retries" --source README.md --max-tokens 500
 
+
+## Integration and proof export
+
+- API v2: Ed25519 intent signing, policy admission, replay checks, lifecycle, source snapshots, Merkle root, integrity verification.
+- SDK: packages/agent-sdk/index.mjs, with signing kept in the caller.
+- Native MCP v2 stdio: mcp-server/ (install dependencies and run npm run smoke).
+- CLI: cli/contextodian.mjs for standalone lexical context packs.
+- Offline verification: cli/verify-receipt.mjs export.json PINNED_SIGNER_KEY_FINGERPRINT.
+- HTTP integration test and source/receipt tamper regression coverage.
+- For source-bearing proof export, set CONTEXTODIAN_ALLOW_PROOF_EXPORT=1. The default is disabled to prevent accidental disclosure of original sources.
+
+## Limitations and release gate
+
+- Mainline deployment is not hosted by this PR. This is a self-hosted single-workspace application, not audited multi-tenant SaaS.
+- The verified state means reproducible output and source integrity only, never truth or downstream task success.
+- Receipts are not signed by the Contextodian server or externally anchored.
+- Compression ratios are estimates using UTF-8 bytes / 4; no certified 100/100 claims.
+- Complete external validation, real-time load tests, multi-node persistence, RBAC, billing and knowledge-vector search remain roadmap items.
+
