@@ -60,3 +60,22 @@ This is a local MVP, not independently security-audited enterprise infrastructur
 ## Roadmap
 PostgreSQL/pgvector, hybrid retrieval, MCP connectors, local model inference (Ollama, LM Studio, WebLLM), multi-workspace roles, audit-grade tracing, tested task-success evaluation, real billing.
 
+
+## v2 Trust Gate (experimental)
+
+The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, registers a public JWK, requests source admission, executes once, and verifies SHA-256 context and source hashes. Use the Vault tab to create a source first. The private key is ephemeral and not stored.
+
+- POST /v2/agents — register agent signing public key
+- POST /v2/intents — admit a signed context request
+- POST /v2/context — execute admitted intent once
+- GET /v2/receipts/:id/verify — recheck provenance and deterministic replay
+- POST /v2/models/ollama/chat — optional real Ollama integration, disabled by default
+
+See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Receipts are **not server-signed**; VERIFIED does **not** prove factual correctness.
+
+## Local CLI
+
+Run without installing any additional CLI dependencies:
+
+    node cli/contextodian.mjs --task "Explain retries" --source README.md --max-tokens 500
+
