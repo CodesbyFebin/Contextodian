@@ -1,0 +1,20 @@
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:#e5edf7;background:#0a1320;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0}.shell{display:grid;grid-template-columns:255px minmax(0,1fr);min-height:100vh}
+aside{background:#101c2e;border-right:1px solid #26384d;padding:28px 18px;display:flex;flex-direction:column;gap:10px}
+.brand{color:#38d9bd;font-size:22px;letter-spacing:-.5px}.brand strong{color:#f3f7fc}
+small{font-size:10px;letter-spacing:1.8px;color:#8aa0b6}
+nav{margin-top:32px;display:flex;flex-direction:column;gap:8px}nav button{width:100%;text-align:left}
+button{cursor:pointer;border:1px solid #30465e;border-radius:9px;background:#182c42;color:#dceafb;padding:11px 15px;font:inherit}
+button:hover,nav button.active{border-color:#38d9bd;color:#38d9bd;background:#183c42}
+button:disabled{opacity:.5;cursor:not-allowed}button.secondary{background:transparent}
+.sidebar-note{margin-top:auto;font-size:12px;color:#8399ac;line-height:1.65}
+main{padding:32px clamp(20px,5vw,88px);min-width:0;max-width:1200px}
+header{display:flex;gap:18px;justify-content:space-between;align-items:center;border-bottom:1px solid #26384d;padding-bottom:20px;font-size:11px;letter-spacing:1.4px;color:#8da1b5}
+h1{font-size:clamp(32px,5vw,54px);margin:38px 0 8px;letter-spacing:-1.5px}.muted{color:#91a5b9}
+section{border:1px solid #2a4159;border-radius:16px;padding:24px;margin:24px 0;background:#101e2d}
+label{display:block;margin:12px 0 8px;font-size:13px;color:#9fc4ce}
+input,textarea{width:100%;padding:12px;border:1px solid #3b5369;border-radius:8px;background:#0b1724;color:#f1f5fb;font:inherit}
+header input{width:230px}textarea{min-height:120px;resize:vertical}section>button{margin-top:14px}pre{max-height:440px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:#b7e7dc;font-size:12px}
+.error{color:#ff9a98;padding:12px;border:1px solid #703a42;border-radius:8px}
+@media(max-width:700px){.shell{grid-template-columns:1fr}aside{padding:18px}nav{flex-direction:row;flex-wrap:wrap;margin-top:8px}nav button{width:auto}main{padding:20px}header{flex-direction:column;align-items:stretch}header input{width:100%}}
+
