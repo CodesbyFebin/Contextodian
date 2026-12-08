@@ -5,6 +5,8 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { engineerContext } from './services/context-engine.js';
+import { registerTrustRoutes } from './routes/trust.js';
+import { registerOllamaRoutes } from './routes/ollama.js';
 
 dotenv.config();
 const key = process.env.CONTEXTODIAN_API_KEY;
@@ -24,9 +26,9 @@ const app = express();
 app.disable('x-powered-by');
 app.use(cors({ origin: process.env.FRONTEND_URL || 'http://localhost:5173' }));
 app.use(express.json({ limit: '2mb' }));
-app.get('/health', (_req, res) => res.json({ status: 'ok', version: '1.0.0' }));
+app.get('/health', (_req, res) => res.json({ status: 'ok', version: '1.2.0', trust_protocol: 'v2-experimental' }));
 let minute = Date.now(), count = 0;
-app.use('/v1', (req, res, next) => {
+app.use(['/v1', '/v2'], (req, res, next) => {
   const supplied = Buffer.from(req.get('authorization') || '');
   const expected = Buffer.from('Bearer ' + key);
   if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
@@ -100,5 +102,7 @@ app.get('/v1/billing/usage', (_req, res) => res.json({
   estimated_context_tokens: db.runs.reduce((n, x) => n + x.after.tokens, 0),
   billing: 'not configured'
 }));
-app.use((err, _req, res, _next) => res.status(400).json({ error: err.message }));
+registerTrustRoutes(app, db, save);
+registerOllamaRoutes(app, db);
+app.use((err, _req, res, _next) => res.status(err.status || 400).json({ error: err.message }));
 app.listen(Number(process.env.PORT || 4000), '0.0.0.0');
