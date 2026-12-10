@@ -19,9 +19,13 @@ let db = { sources: [], agents: [], runs: [], marketplace: [] };
 try {
   db = { ...db, ...JSON.parse(readFileSync(statePath, 'utf8')) };
 } catch (err) { if (err.code !== 'ENOENT') throw err; }
-function save() {
-  writeFileSync(statePath + '.tmp', JSON.stringify(db), { mode: 0o600 });
+function save(state = db) {
+  writeFileSync(statePath + '.tmp', JSON.stringify(state), { mode: 0o600 });
   renameSync(statePath + '.tmp', statePath);
+}
+function saveCollection(group, items) {
+  save({ ...db, [group]: items });
+  db[group] = items;
 }
 const app = express();
 app.disable('x-powered-by');
@@ -57,14 +61,14 @@ for (const group of ['sources', 'agents', 'marketplace']) {
       if (!run) return res.status(400).json({ error: 'Valid run_id required' });
       item.pack = run.pack;
     }
-    db[group].push(item); save();
+    saveCollection(group, [...db[group], item]);
     res.status(201).json(item);
   });
   app.delete('/v1/' + group + '/:id', (req, res) => {
-    const len = db[group].length;
-    db[group] = db[group].filter(x => x.id !== req.params.id);
-    if (db[group].length === len) return res.status(404).json({ error: 'Not found' });
-    save(); res.json({ ok: true });
+    const items = db[group].filter(x => x.id !== req.params.id);
+    if (items.length === db[group].length) return res.status(404).json({ error: 'Not found' });
+    saveCollection(group, items);
+    res.json({ ok: true });
   });
 }
 function createRun(body = {}) {
@@ -73,20 +77,20 @@ function createRun(body = {}) {
     sources: body.sources ?? db.sources,
     maxTokens: body.max_tokens ?? 500
   });
-  const item = { id: randomUUID(), created_at: new Date().toISOString(), ...result };
-  db.runs.push(item);
-  return item;
+  return { id: randomUUID(), created_at: new Date().toISOString(), ...result };
 }
 function safe(handler) {
   return (req, res, next) => { try { handler(req, res); } catch (err) { next(err); } };
 }
 app.post('/v1/context', safe((req, res) => {
   const item = createRun(req.body);
-  save(); res.json(item);
+  saveCollection('runs', [...db.runs, item]);
+  res.json(item);
 }));
 app.post('/v1/context/optimize', safe((req, res) => {
   const item = createRun(req.body);
-  save(); res.json(item);
+  saveCollection('runs', [...db.runs, item]);
+  res.json(item);
 }));
 app.post('/v1/factory/run', safe((req, res) => {
   const { tasks, ...rest } = req.body || {};
@@ -94,7 +98,8 @@ app.post('/v1/factory/run', safe((req, res) => {
       tasks.some(t => typeof t !== 'string' || !t.trim()))
     return res.status(400).json({ error: 'Provide 1–50 nonempty tasks' });
   const results = tasks.map(task => createRun({ ...rest, task }));
-  save(); res.json({ results });
+  saveCollection('runs', [...db.runs, ...results]);
+  res.json({ results });
 }));
 app.get('/v1/runs', (_req, res) => res.json(db.runs));
 app.get('/v1/billing/usage', (_req, res) => res.json({
