@@ -45,7 +45,7 @@ async function setup() {
   assert(health.storage === 'postgres', 'expected the PostgreSQL store, got ' + health.storage);
   assert(health.signed_receipts === true, 'server-signed receipts are not enabled');
 
-  const source = await api('/v1/sources', { name: 'compose smoke', text: Array(40).fill('Retry with backoff.').join('\n') });
+  const source = await api('/v1/sources', { name: 'compose smoke', text: Array(80).fill('Retry with backoff.').join('\n') });
   assert(source.status === 201, 'source create failed: ' + source.status);
 
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
