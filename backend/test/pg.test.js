@@ -591,3 +591,8 @@ test('postgres: backup and restore reproduce the database and reject a tampered 
   assert.equal(restoredCli.code, 0, restoredCli.stderr);
   assert.equal(JSON.parse(restoredCli.stdout).restored.contextodian_intents, 1);
 });
+
+test('backup refuses missing tables or inconsistent counts',()=>{
+  assert.equal(verifyBackup({protocol:'contextodian/pg-backup/v1',tables:{},counts:{},sha256:'fake'}),false);
+  assert.equal(verifyBackup({protocol:'contextodian/pg-backup/v1',tables:null}),false);
+});

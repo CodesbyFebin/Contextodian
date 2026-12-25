@@ -17,6 +17,8 @@ export async function createBackup({ adminUrl }) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      // Refuse a role whose RLS policy would silently omit other tenants.
+      await client.query('SET LOCAL row_security = off');
       const tables = {};
       for (const table of BACKUP_TABLES) {
         const result = await client.query(`SELECT json_agg(row_to_json(t)) AS rows FROM ${table} t`);
@@ -45,6 +47,7 @@ export async function restoreBackup({ adminUrl, backup }) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query('SET LOCAL row_security = off');
       await client.query(`TRUNCATE ${BACKUP_TABLES.join(', ')}`);
       for (const table of BACKUP_TABLES) {
         const rows = backup.tables[table] ?? [];

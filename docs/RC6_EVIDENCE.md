@@ -62,3 +62,16 @@ Integrated local Node 24 run: 78 tests, 66 passed, 12 PostgreSQL tests skipped
 implementation; the integration preserved the successor's SDK/MCP unchanged.
 Local frontend compiled and the two build output trees matched. Browser download
 was blocked locally; three-browser qualification is a CI gate.
+
+Follow-up: OpenTelemetry SDK/exporter upgraded to 2.8.0/0.219.0 after
+npm audit identified a moderate baggage-allocation advisory in the older
+version. Production backend npm audit at moderate threshold returned zero
+vulnerabilities and the actual OTLP exporter regression passed. Backup and
+restore now set row_security=off transaction-locally, so an RLS-constrained
+role cannot silently capture only a subset of tenants.
+
+The public-TSA CI job sends only a disposable synthetic checkpoint imprint to
+DigiCert over HTTPS; verifies its signed response using the runner's independent
+system CA bundle; and retains the response as a CI artifact. No user or
+production records are transmitted. Local external-network access is restricted.
+Latest pre-push backend suite: 79 tests, 67 passed, 12 PostgreSQL skipped.
