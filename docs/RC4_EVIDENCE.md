@@ -33,7 +33,7 @@ Base for this round: RC3 commit `2571224`.
 - `cd backend && DATABASE_URL=… npm test` — 64 tests, all pass (PostgreSQL 19 embedded server, Node 20.20.2 sandbox).
 - New `backend/test/audit.test.js` (3 tests); `execution-recovery.test.js` extended to 9; `execution.test.js` 4; `pg.test.js` 10.
 - `node backend/scripts/benchmark.mjs 200` on this sandbox (Node 20.20.2, linux/x64): engineerContext over 400 lines, 800-token budget — median 2.276 ms, p95 5.014 ms, 386 ops/s; Ed25519 intent verify — median 0.098 ms, 9186 ops/s; 8150 → 789 tokens (100:9.7, UTF-8 bytes / 4 estimate). These are single-machine CPU numbers, not a throughput claim.
-- CI on the RC4 commit: backend (22, 24), postgres service, frontend, mcp, sdk, security, docker, sbom.
+- CI on the RC4 commit 69ccb22 (run 51856303534), 9/9 jobs green: backend (Node 22), backend (Node 24), postgres (postgres:16 service, 64 tests, 64 pass, 0 skipped), frontend, mcp, sdk, security, docker (compose up + restart smoke), sbom.
 
 ## Not done in RC4
 
