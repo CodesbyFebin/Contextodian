@@ -37,7 +37,7 @@ Base for this round: RC1 commit `826ee9f`.
 - `node --test packages/agent-sdk/test.mjs` — 5 pass.
 - `cd mcp-server && npm run smoke` — passed.
 - `cd frontend && npm ci && npm run build` — built with Vite 8; `npm audit --audit-level=high` clean in all three workspaces.
-- CI on the RC2 commit: backend (Node 22, 24), postgres service (postgres:16), frontend, mcp, sdk, security.
+- CI on the RC2 commit 232d6dc (run 51853040421), all seven jobs green: backend (Node 22), backend (Node 24), postgres (postgres:16 service — 49 tests, 49 pass, 0 skipped, including the RLS, migration and two-process tests), frontend (Vite 8 build), mcp, sdk, security.
 
 ## Not done in RC2
 
