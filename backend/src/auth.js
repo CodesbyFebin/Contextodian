@@ -10,7 +10,7 @@ export const SCOPES = [
   'marketplace:read', 'marketplace:write',
   'context:engineer', 'runs:read', 'usage:read',
   'trust:agents', 'trust:admit', 'trust:execute', 'trust:read',
-  'keys:manage'
+  'executions:reconcile', 'keys:manage'
 ];
 const TENANT = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const KEY_PREFIX = 'cdo_';

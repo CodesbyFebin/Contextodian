@@ -428,3 +428,66 @@ test('postgres: server refuses to start with a privileged database role and runs
     assert.equal(health.storage, 'postgres');
   } finally { running.child.kill('SIGTERM'); }
 });
+
+
+test('postgres: privilege validation rejects escalation paths and unqualified tables', { skip }, async () => {
+  await reset();
+  const admin = new pg.Pool({ connectionString });
+  const urlFor = (role, password) => {
+    const url = new URL(connectionString);
+    url.username = role;
+    url.password = password;
+    return url.toString();
+  };
+  const check = async (role, password, options) => {
+    const pool = new pg.Pool({ connectionString: urlFor(role, password) });
+    try { return await checkRuntimePrivileges(pool, options); } finally { await pool.end(); }
+  };
+  try {
+    await admin.query(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_bypassrls_test') THEN
+        CREATE ROLE contextodian_bypassrls_test LOGIN PASSWORD 'pw' NOSUPERUSER BYPASSRLS;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_member_test') THEN
+        CREATE ROLE contextodian_member_test LOGIN PASSWORD 'pw' NOSUPERUSER NOBYPASSRLS;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_createrole_test') THEN
+        CREATE ROLE contextodian_createrole_test LOGIN PASSWORD 'pw' NOSUPERUSER NOBYPASSRLS CREATEROLE;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_owner_test') THEN
+        CREATE ROLE contextodian_owner_test LOGIN PASSWORD 'pw' NOSUPERUSER NOBYPASSRLS;
+      END IF;
+    END $$;`);
+    await admin.query('GRANT contextodian_bypassrls_test TO contextodian_member_test');
+  } finally { await admin.end(); }
+
+  // A role that has BYPASSRLS itself.
+  const bypass = await check('contextodian_bypassrls_test', 'pw');
+  assert.equal(bypass.ok, false);
+  assert.match(bypass.reason, /BYPASSRLS/);
+
+  // A role that inherits BYPASSRLS through membership.
+  const member = await check('contextodian_member_test', 'pw');
+  assert.equal(member.ok, false);
+  assert.match(member.reason, /inherits privileges from: contextodian_bypassrls_test/);
+
+  // A role that could grant itself a bypassing role.
+  const createrole = await check('contextodian_createrole_test', 'pw');
+  assert.equal(createrole.ok, false);
+  assert.match(createrole.reason, /CREATEROLE/);
+
+  // The owner of a tenant table could disable row-level security.
+  const owner = new pg.Pool({ connectionString });
+  try {
+    await owner.query('ALTER TABLE contextodian_records OWNER TO contextodian_owner_test');
+    const owned = await check('contextodian_owner_test', 'pw');
+    assert.equal(owned.ok, false);
+    assert.match(owned.reason, /owns tenant tables \(contextodian_records\)/);
+    await owner.query('ALTER TABLE contextodian_records OWNER TO CURRENT_USER');
+  } finally { await owner.end(); }
+
+  // Tables are resolved schema-qualified, not through search_path.
+  const wrongSchema = await check('contextodian_runtime_test', 'runtime_pw', { schema: 'not_the_schema' });
+  assert.equal(wrongSchema.ok, false);
+  assert.match(wrongSchema.reason, /missing from schema "not_the_schema"/);
+});

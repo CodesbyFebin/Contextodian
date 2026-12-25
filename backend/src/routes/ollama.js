@@ -36,7 +36,7 @@ export function registerOllamaRoutes(app, { store, keyring, config }) {
 
     // 1. Validate the signed execution binding and take a leased, fenced claim.
     const claim = await claimExecution({ store, keyring, maxTokens, leaseMs, tenant,
-      intentId: intent_id, request });
+      intentId: intent_id, request, actor: req.principal.subject });
     // 2. Record that the request may now reach the provider.
     if (!await markSending({ store, leaseMs, tenant, intentId: intent_id, token: claim.token }))
       throw httpError(409, 'Execution claim was superseded by another worker');
@@ -59,9 +59,10 @@ export function registerOllamaRoutes(app, { store, keyring, config }) {
       }
       result = await response.json();
     } catch (error) {
-      const outcome = classifyUpstreamFailure(error);
+      const outcome = classifyUpstreamFailure(error, {
+        providerRejectsBeforeExecution: config.providerRejectsBeforeExecution === true });
       await releaseExecution({ store, tenant, intentId: intent_id, token: claim.token, outcome,
-        reason: error.message });
+        reason: error.message, actor: req.principal.subject });
       if (outcome === 'not_sent') throw httpError(502, 'Model provider request failed: ' + error.message);
       throw httpError(409, 'Model execution outcome is ambiguous; the intent is blocked until an operator reconciles it (' + error.message + ')');
     } finally { clearTimeout(timeout); }
@@ -69,7 +70,7 @@ export function registerOllamaRoutes(app, { store, keyring, config }) {
     // 3. Record the execution against the fencing token; a superseded worker writes nothing.
     const answer = String(result.message?.content || '');
     const finalized = await finalizeExecution({ store, keyring, tenant, intentId: intent_id,
-      token: claim.token, request, answer, done: result.done === true });
+      token: claim.token, request, answer, done: result.done === true, actor: req.principal.subject });
     if (finalized.error) throw finalized.error;
     res.json({ provider: 'ollama-local', model, intent_id, answer, done: result.done === true,
       metrics: { prompt_eval_count: result.prompt_eval_count ?? null, eval_count: result.eval_count ?? null },

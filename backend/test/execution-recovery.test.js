@@ -100,23 +100,29 @@ test('upstream 5xx is ambiguous: blocked until an operator reconciles it', async
 
     // Reconciliation with an outcome other than "failed" is refused.
     const wrong = await app.request('/v2/receipts/' + intentId + '/executions/reconcile',
-      { body: { outcome: 'completed' } });
+      { body: { outcome: 'completed', evidence: 'provider log 123' } });
     assert.equal(wrong.status, 400);
 
-    // A scoped key without trust:execute cannot reconcile.
-    const minted = await app.request('/v1/api-keys',
-      { body: { tenant: 'acme', subject: 'bot', scopes: ['trust:read'] } });
+    // RC4: reconciliation needs its dedicated scope - a trust:execute key is not enough.
+    const minted = await app.request('/v1/api-keys', { body: { tenant: 'acme', subject: 'bot',
+      scopes: ['trust:read', 'trust:execute'] } });
     assert.equal((await app.request('/v2/receipts/' + intentId + '/executions/reconcile',
-      { key: minted.data.key, body: { outcome: 'failed' } })).status, 403);
+      { key: minted.data.key, body: { outcome: 'failed', evidence: 'provider log 123' } })).status, 403);
+
+    // RC4: reconciliation without evidence is refused.
+    const noEvidence = await app.request('/v2/receipts/' + intentId + '/executions/reconcile',
+      { body: { outcome: 'failed' } });
+    assert.equal(noEvidence.status, 400);
 
     const reconciled = await app.request('/v2/receipts/' + intentId + '/executions/reconcile',
-      { body: { outcome: 'failed', note: 'provider logs show no completion' } });
+      { body: { outcome: 'failed', evidence: 'provider log 123', note: 'provider logs show no completion' } });
     assert.equal(reconciled.status, 200);
     assert.equal(reconciled.data.retry_allowed, true);
     record = await getRecord(app, intentId);
     assert.equal(record.execution_claim, undefined);
     assert.equal(record.execution_reconciliations.length, 1);
     assert.equal(record.execution_reconciliations[0].by, 'workspace-admin');
+    assert.equal(record.execution_reconciliations[0].evidence, 'provider log 123');
   } finally { await app.close(); await ollama.close(); }
 });
 
@@ -182,5 +188,54 @@ test('a live claim held by another worker is refused without blocking it', async
     const record = await getRecord(app, intentId);
     assert.equal(record.execution_claim.token, 'live-worker');
     assert.equal(record.execution_claim.phase, 'claimed');
+  } finally { await app.close(); await ollama.close(); }
+});
+
+
+test('a live claim cannot be reconciled: only an ambiguous outcome can', async () => {
+  const ollama = await startFakeOllama();
+  const app = await startApp({ config: { enableOllama: true, ollamaUrl: ollama.url } });
+  try {
+    const intentId = await setup(app);
+    // phase 'claimed', lease live: a worker may be about to dispatch.
+    await plantClaim(app, intentId, { phase: 'claimed', lease_expires_at: Date.now() + 60000, token: 'worker-A' });
+    const reconcile = body => app.request('/v2/receipts/' + intentId + '/executions/reconcile', { body });
+    const live = await reconcile({ outcome: 'failed', evidence: 'operator says so' });
+    assert.equal(live.status, 409);
+    assert.match(live.data.error, /ambiguous/i);
+    assert.equal((await getRecord(app, intentId)).execution_claim.token, 'worker-A', 'the live claim is untouched');
+
+    // phase 'sending', lease live: the provider may be executing right now.
+    await plantClaim(app, intentId, { phase: 'sending', lease_expires_at: Date.now() + 60000, token: 'worker-B' });
+    const inFlight = await reconcile({ outcome: 'failed', evidence: 'operator says so' });
+    assert.equal(inFlight.status, 409);
+    assert.equal((await getRecord(app, intentId)).execution_claim.phase, 'sending');
+  } finally { await app.close(); await ollama.close(); }
+});
+
+test('markSending and finalizeExecution enforce phase, lease and token', async () => {
+  const ollama = await startFakeOllama();
+  const app = await startApp({ config: { enableOllama: true, ollamaUrl: ollama.url } });
+  try {
+    const intentId = await setup(app);
+    await plantClaim(app, intentId, { phase: 'claimed', lease_expires_at: Date.now() - 1, token: 'expired' });
+    // An expired lease is not dispatched.
+    assert.equal(await markSending({ store: app.store, tenant: 'default', intentId, token: 'expired' }), false);
+
+    await plantClaim(app, intentId, { phase: 'claimed', lease_expires_at: Date.now() + 60000, token: 'live' });
+    // A wrong token is not dispatched.
+    assert.equal(await markSending({ store: app.store, tenant: 'default', intentId, token: 'other' }), false);
+    // The right token, in phase 'claimed', with a live lease, is dispatched once.
+    assert.equal(await markSending({ store: app.store, tenant: 'default', intentId, token: 'live' }), true);
+    // Already sending: a second dispatch is refused.
+    assert.equal(await markSending({ store: app.store, tenant: 'default', intentId, token: 'live' }), false);
+
+    // Finalization requires the sending phase and the same token.
+    const wrongToken = await finalizeExecution({ store: app.store, keyring: app.keyring, tenant: 'default',
+      intentId, token: 'other', request: GOOD, answer: 'x', done: true });
+    assert.equal(wrongToken.error.status, 409);
+    const ok = await finalizeExecution({ store: app.store, keyring: app.keyring, tenant: 'default',
+      intentId, token: 'live', request: GOOD, answer: 'Use exponential backoff.', done: true });
+    assert.ok(ok.execution);
   } finally { await app.close(); await ollama.close(); }
 });

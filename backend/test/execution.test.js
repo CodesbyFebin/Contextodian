@@ -88,18 +88,32 @@ test('an intent without a signed execution binding cannot reach the model', asyn
   } finally { await app.close(); await ollama.close(); }
 });
 
-test('a provider rejection (4xx) releases the claim so the intent can be retried', async () => {
-  const failing = await startFakeOllama({ fail: true, status: 400 });
-  const app = await startApp({ config: { enableOllama: true, ollamaUrl: failing.url } });
+test('a provider 4xx is ambiguous unless the provider is documented to reject before running', async () => {
+  // Default (conservative): a 4xx response does not prove the provider skipped the request.
+  const conservative = await startFakeOllama({ fail: true, status: 400 });
+  const app = await startApp({ config: { enableOllama: true, ollamaUrl: conservative.url } });
   try {
     const { intentId } = await setup(app, { model: 'llama3.2:1b',
       prompt_hash: promptHash(PROMPT), max_output_tokens: 64 });
     const body = { intent_id: intentId, model: 'llama3.2:1b', prompt: PROMPT, max_output_tokens: 64 };
-    assert.equal((await app.request('/v2/models/ollama/chat', { body })).status, 502);
+    assert.equal((await app.request('/v2/models/ollama/chat', { body })).status, 409);
     const record = await app.store.transaction(tx => tx.getIntent('default', intentId));
+    assert.equal(record.execution_claim.phase, 'ambiguous');
+  } finally { await app.close(); await conservative.close(); }
+
+  // With the documented provider guarantee, a 4xx releases the claim for a retry.
+  const documented = await startFakeOllama({ fail: true, status: 400 });
+  const app2 = await startApp({ config: { enableOllama: true, ollamaUrl: documented.url,
+    providerRejectsBeforeExecution: true } });
+  try {
+    const { intentId } = await setup(app2, { model: 'llama3.2:1b',
+      prompt_hash: promptHash(PROMPT), max_output_tokens: 64 });
+    const body = { intent_id: intentId, model: 'llama3.2:1b', prompt: PROMPT, max_output_tokens: 64 };
+    assert.equal((await app2.request('/v2/models/ollama/chat', { body })).status, 502);
+    const record = await app2.store.transaction(tx => tx.getIntent('default', intentId));
     assert.equal(record.execution_claim, undefined);
     assert.equal(record.execution_result, undefined);
-  } finally { await app.close(); await failing.close(); }
+  } finally { await app2.close(); await documented.close(); }
 });
 
 test('tampering with the recorded execution output is detected', async () => {

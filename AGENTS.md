@@ -12,6 +12,8 @@ Mission: evidence-first, local-first context for agents.
 - Every stored record carries a tenant_id, every query filters by the authenticated tenant, and PostgreSQL row-level security enforces the same boundary in the database.
 - Model executions must match the signed execution binding of the intent; never accept caller-supplied model, prompt or output limits after admission.
 - A verified intent is executed on a model at most once; the execution is recorded and attested.
+- Only an ambiguous execution claim can be reconciled, only with evidence, only with the executions:reconcile scope.
+- Never treat an upstream HTTP response as proof that the provider did not execute; only connection-level failures are definite.
 - API keys are stored only as SHA-256 hashes; the plaintext is returned once at creation.
 - The 100:10 ratio is a target, not a guarantee, certification, or performance benchmark.
 - Do not invent model output, uptime, billing figures, integrations, compliance, or task success.

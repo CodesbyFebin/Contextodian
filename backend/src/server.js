@@ -47,7 +47,9 @@ const config = {
   ollamaUrl: process.env.OLLAMA_URL || 'http://localhost:11434',
   executionLeaseMs: Number(process.env.CONTEXTODIAN_EXECUTION_LEASE_MS || 30000),
   executionTimeoutMs: Number(process.env.CONTEXTODIAN_EXECUTION_TIMEOUT_MS || 60000),
-  version: '3.0.0-rc3'
+  // Only for a provider documented to reject a request before running it (4xx = not executed).
+  providerRejectsBeforeExecution: process.env.CONTEXTODIAN_PROVIDER_REJECTS_BEFORE_EXECUTION === '1',
+  version: '3.0.0-rc4'
 };
 const auth = createAuth({ workspaceKey: key, workspaceTenant, store,
   rateLimitPerMinute: Number(process.env.CONTEXTODIAN_RATE_LIMIT_PER_MIN || 120) });

@@ -73,6 +73,29 @@ The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, register
 
 See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Since RC1, executed receipts are **signed by the server Ed25519 key** and can be verified offline against its pinned fingerprint; VERIFIED still does **not** prove factual correctness.
 
+## Ultimate MAX RC4 — independent trust, intelligence and production assurance
+
+RC4 hardens the RC3 execution state machine and privilege checks, and adds the audit log and benchmark tools.
+
+### TrustGuard — reconciliation and execution transitions
+
+- Reconciliation now requires the dedicated scope `executions:reconcile` (the workspace key has it; `trust:execute` does not), a non-empty `evidence` string (provider request id or log reference), and a claim whose phase is `ambiguous`. A live claim (`claimed` or `sending` inside its lease) is refused and left untouched.
+- `markSending` requires phase `claimed`, the same fencing token and a live lease. `finalizeExecution` requires phase `sending` and the same token.
+- Upstream failure classification is conservative: only connection refused, DNS failure and host unreachable are `not_sent`. Every HTTP response, including 4xx, is ambiguous. `CONTEXTODIAN_PROVIDER_REJECTS_BEFORE_EXECUTION=1` documents a provider that rejects before running.
+
+### DeployGuard — database privilege validation
+
+`checkRuntimePrivileges` now also rejects: a runtime role with `CREATEROLE`; a role that is a member of a superuser or `BYPASSRLS` role (inherited bypass); a role that owns a tenant table or the schema; and tenant tables that do not resolve, schema-qualified, in the expected schema.
+
+### AuditVault — hash-chained audit log
+
+- `backend/src/audit.js` writes per-tenant, append-only events in the same transaction as the action: `intent.admitted`, `intent.executed`, `execution.claimed`, `execution.completed`, `execution.released`, `execution.ambiguous`, `execution.reconciled`, `server_key.rotated`, `server_key.revoked`.
+- Each event carries `seq`, `prev_hash` and `hash`; editing or deleting an event breaks the chain. `GET /v2/audit` returns the events and `{ok, count, head}` from `verifyAuditChain`.
+
+### ContextBench
+
+`node backend/scripts/benchmark.mjs [iterations]` prints a JSON baseline (median/p95 latency, ops/sec, token before/after). It measures pure CPU work only.
+
 ## Ultimate MAX RC3 — production assurance
 
 RC3 closes the three release blockers found in RC2 and adds the role split the Docker stack was missing. Tests are in `backend/test/`.

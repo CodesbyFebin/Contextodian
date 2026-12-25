@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { checkExecutionBinding, createTrustEngine, outputDigest, promptHash } from './protocol.js';
 import { httpError } from '../http-error.js';
+import { appendAudit } from '../audit.js';
 
 // RC3 durable execution state machine.
 //
@@ -28,7 +29,7 @@ const view = async (tx, tenant, record) => ({
 });
 
 export async function claimExecution({ store, keyring, maxTokens, leaseMs = EXECUTION_LEASE_MS,
-  tenant, intentId, request, now = Date.now }) {
+  tenant, intentId, request, actor = 'system', now = Date.now }) {
   const outcome = await store.transaction(async tx => {
     const record = await tx.getIntent(tenant, intentId, { forUpdate: true });
     if (!record || record.state !== 'VERIFIED')
@@ -63,20 +64,26 @@ export async function claimExecution({ store, keyring, maxTokens, leaseMs = EXEC
       lease_expires_at: at + leaseMs, model: request.model, prompt_hash: promptHash(request.prompt),
       max_output_tokens: request.max_output_tokens, attempt: (previous?.attempt ?? 0) + 1 };
     await tx.saveIntent(tenant, record);
+    await appendAudit(tx, tenant, { actor, action: 'execution.claimed', subject: intentId,
+      detail: { token: token.slice(0, 8) + '...', attempt: record.execution_claim.attempt } });
     return { token, context: record.result.pack.context };
   });
   if (outcome.error) throw outcome.error;
   return outcome;
 }
 
-// Records that the worker is about to contact the provider. Returns false when the
-// claim was superseded (stale worker), in which case the worker must not call the provider.
+// Records that the worker is about to contact the provider. RC4: the claim must be in
+// phase 'claimed', hold the same fencing token and still be inside its lease. Anything
+// else returns false, and the worker must not call the provider.
 export async function markSending({ store, leaseMs = EXECUTION_LEASE_MS, tenant, intentId, token, now = Date.now }) {
   return store.transaction(async tx => {
     const record = await tx.getIntent(tenant, intentId, { forUpdate: true });
-    if (!record?.execution_claim || record.execution_claim.token !== token) return false;
-    record.execution_claim.phase = 'sending';
-    record.execution_claim.lease_expires_at = now() + leaseMs;
+    const claim = record?.execution_claim;
+    if (!claim || claim.token !== token) return false;
+    if (claim.phase !== 'claimed') return false;
+    if ((claim.lease_expires_at ?? 0) <= now()) return false;
+    claim.phase = 'sending';
+    claim.lease_expires_at = now() + leaseMs;
     await tx.saveIntent(tenant, record);
     return true;
   });
@@ -84,12 +91,15 @@ export async function markSending({ store, leaseMs = EXECUTION_LEASE_MS, tenant,
 
 // Writes the recorded execution. A worker holding a superseded token writes nothing.
 export async function finalizeExecution({ store, keyring, tenant, intentId, token, request,
-  answer, done, now = Date.now }) {
+  answer, done, actor = 'system', now = Date.now }) {
   return store.transaction(async tx => {
     const record = await tx.getIntent(tenant, intentId, { forUpdate: true });
     if (!record) return { error: httpError(404, 'Unknown intent') };
-    if (!record.execution_claim || record.execution_claim.token !== token)
+    const claim = record.execution_claim;
+    if (!claim || claim.token !== token)
       return { error: httpError(409, 'Execution claim was superseded by another worker') };
+    if (claim.phase !== 'sending')
+      return { error: httpError(409, 'Execution claim is not in the sending phase') };
     const execution = { model: request.model, prompt_hash: promptHash(request.prompt),
       max_output_tokens: request.max_output_tokens, output_digest: outputDigest(answer), done,
       completed_at: new Date(now()).toISOString() };
@@ -97,13 +107,15 @@ export async function finalizeExecution({ store, keyring, tenant, intentId, toke
     record.execution_result = execution;
     delete record.execution_claim;
     await tx.saveIntent(tenant, record);
+    await appendAudit(tx, tenant, { actor, action: 'execution.completed', subject: intentId,
+      detail: { model: execution.model, output_digest: execution.output_digest } });
     return { execution };
   });
 }
 
 // 'not_sent' releases the claim (the request never reached the provider, so a retry is safe).
 // 'ambiguous' keeps the intent blocked: the provider may have executed the request.
-export async function releaseExecution({ store, tenant, intentId, token, outcome, reason }) {
+export async function releaseExecution({ store, tenant, intentId, token, outcome, reason, actor = 'system' }) {
   return store.transaction(async tx => {
     const record = await tx.getIntent(tenant, intentId, { forUpdate: true });
     if (!record?.execution_claim || record.execution_claim.token !== token) return { released: false };
@@ -113,38 +125,53 @@ export async function releaseExecution({ store, tenant, intentId, token, outcome
       record.execution_claim = ambiguousClaim(record.execution_claim, reason ?? 'upstream outcome unknown', Date.now());
     }
     await tx.saveIntent(tenant, record);
+    await appendAudit(tx, tenant, { actor, action: outcome === 'not_sent' ? 'execution.released' : 'execution.ambiguous',
+      subject: intentId, detail: { reason: reason ?? null } });
     return { released: true, outcome };
   });
 }
 
-// Operator reconciliation: only an explicit "the provider did not complete this" clears an
-// ambiguous claim. Nothing here can mark an execution as completed on the provider's behalf.
-export async function reconcileExecution({ store, tenant, intentId, actor, outcome, note }) {
+// Operator reconciliation: only an explicit, evidence-backed "the provider did not complete
+// this" clears an ambiguous claim. RC4: a live or recoverable claim (phase 'claimed' or
+// 'sending') can never be reconciled - only an 'ambiguous' outcome can, and the approval
+// must carry evidence. Nothing here can mark an execution completed on the provider's behalf.
+export async function reconcileExecution({ store, tenant, intentId, actor, outcome, evidence, note }) {
   return store.transaction(async tx => {
     const record = await tx.getIntent(tenant, intentId, { forUpdate: true });
     if (!record) return { error: httpError(404, 'Unknown intent') };
     if (record.execution_result) return { error: httpError(409, 'Execution already recorded for this intent') };
-    if (!record.execution_claim) return { error: httpError(409, 'No execution claim to reconcile') };
+    const claim = record.execution_claim;
+    if (!claim) return { error: httpError(409, 'No execution claim to reconcile') };
+    if (claim.phase !== 'ambiguous')
+      return { error: httpError(409, 'Only an ambiguous execution claim can be reconciled; claim phase is ' + claim.phase) };
     if (outcome !== 'failed')
       return { error: httpError(400, 'Only outcome "failed" (provider did not complete) can be reconciled; a completed execution cannot be reconstructed') };
+    if (typeof evidence !== 'string' || !evidence.trim() || evidence.length > 1000)
+      return { error: httpError(400, 'Evidence for the reconciliation is required (for example the provider request id or log reference)') };
     record.execution_reconciliations = [...(record.execution_reconciliations ?? []),
-      { at: new Date().toISOString(), by: actor, outcome: 'failed', note: typeof note === 'string' ? note.slice(0, 500) : null,
-        claim_token: record.execution_claim.token, claim_phase: record.execution_claim.phase }];
+      { at: new Date().toISOString(), by: actor, outcome: 'failed', evidence: evidence.trim(),
+        note: typeof note === 'string' ? note.slice(0, 500) : null,
+        claim_token: claim.token, claim_phase: claim.phase, claim_reason: claim.reason ?? null }];
     delete record.execution_claim;
     await tx.saveIntent(tenant, record);
-    return { intent_id: record.id, reconciled: true, outcome: 'failed', retry_allowed: true };
+    await appendAudit(tx, tenant, { actor, action: 'execution.reconciled', subject: intentId,
+      detail: { outcome: 'failed', evidence: evidence.trim() } });
+    return { intent_id: record.id, reconciled: true, outcome: 'failed', retry_allowed: true,
+      approved_by: actor, evidence: evidence.trim() };
   });
 }
 
-// An error is 'not_sent' only when it proves the request never reached the provider
-// (connection refused, DNS failure, or the provider rejected it with a 4xx).
-// Everything else - timeouts, aborted requests, resets, 5xx, unreadable responses -
-// is ambiguous: the provider may have executed.
-export function classifyUpstreamFailure(error) {
+// An error is 'not_sent' only when it proves the request never reached the provider:
+// the connection was refused or the host/name could not be reached.
+// Everything else - timeouts, aborted requests, resets, every HTTP response including
+// 4xx, and unreadable bodies - is ambiguous: the provider may have executed.
+// RC4: a 4xx response only counts as 'not_sent' when the operator has documented that
+// this provider rejects requests before running them (providerRejectsBeforeExecution).
+export function classifyUpstreamFailure(error, { providerRejectsBeforeExecution = false } = {}) {
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return 'ambiguous';
   const code = error?.cause?.code ?? error?.code;
   if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) return 'not_sent';
-  if (Number.isInteger(error?.upstream_status)) return error.upstream_status >= 500 ? 'ambiguous' : 'not_sent';
-  if (error?.status === 400 || error?.status === 403 || error?.status === 404) return 'not_sent';
+  if (providerRejectsBeforeExecution && Number.isInteger(error?.upstream_status) &&
+      error.upstream_status >= 400 && error.upstream_status < 500) return 'not_sent';
   return 'ambiguous';
 }

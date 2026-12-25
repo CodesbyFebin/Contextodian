@@ -5,9 +5,9 @@ import { httpError } from '../http-error.js';
 // Single-process JSON state store with serialized transactions.
 // A transaction snapshots state, applies its work and only publishes it after the
 // atomic file write succeeds. Multi-process deployments must use the PostgreSQL store.
-const COLLECTIONS = ['sources', 'agents', 'marketplace', 'runs', 'trust_agents', 'api_keys'];
+const COLLECTIONS = ['sources', 'agents', 'marketplace', 'runs', 'trust_agents', 'api_keys', 'audit_events'];
 const emptyState = () => ({ version: 3, sources: [], agents: [], marketplace: [], runs: [],
-  trust_agents: [], api_keys: [], intents: [] });
+  trust_agents: [], api_keys: [], intents: [], audit_events: [] });
 const clone = value => value === undefined ? undefined : structuredClone(value);
 
 export function createJsonStore({ dataDir, defaultTenant = 'default' }) {

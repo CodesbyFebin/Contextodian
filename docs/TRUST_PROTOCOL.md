@@ -69,7 +69,10 @@ A model execution is a durable, leased, fenced state stored on the intent row (`
 
 - Each claim has a fencing token and a lease. A worker that lost its lease writes nothing: the token check on `finalizeExecution` rejects it. Becoming `ambiguous` rotates the token.
 - `not_sent` failures (connection refused, DNS failure, provider 4xx) release the claim. Everything else after the request was sent is ambiguous and blocks retries.
-- Reconciliation is the only way out of `ambiguous`: `POST /v2/receipts/:id/executions/reconcile` with `{"outcome":"failed"}` records the actor and time and releases the claim. A completed execution cannot be reconstructed or marked complete by an operator.
+- Reconciliation is the only way out of `ambiguous`: `POST /v2/receipts/:id/executions/reconcile` with `{"outcome":"failed","evidence":"<provider request id or log reference>"}` records the actor, time and evidence, and releases the claim. A completed execution cannot be reconstructed or marked complete by an operator.
+- RC4: reconciliation requires the dedicated scope `executions:reconcile` (the workspace key has it; `trust:execute` does not), requires non-empty `evidence`, and only accepts a claim whose phase is `ambiguous`. A live claim (`claimed` or `sending` inside its lease) is refused with 409 and left untouched.
+- RC4: `markSending` requires phase `claimed`, the same fencing token and a live lease; `finalizeExecution` requires phase `sending` and the same token.
+- RC4: only connection-level failures (connection refused, DNS failure, host unreachable) count as `not_sent`. Every HTTP response, including 4xx, is ambiguous unless the operator sets `CONTEXTODIAN_PROVIDER_REJECTS_BEFORE_EXECUTION=1` for a provider documented to reject requests before running them.
 
 ## Database roles (RC3)
 

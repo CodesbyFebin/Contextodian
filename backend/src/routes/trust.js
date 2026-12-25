@@ -1,5 +1,6 @@
 import { createTrustEngine } from '../trust/protocol.js';
 import { reconcileExecution } from '../trust/execution.js';
+import { appendAudit, verifyAuditChain } from '../audit.js';
 import { requireScope } from '../auth.js';
 import { asyncRoute, httpError } from '../http-error.js';
 
@@ -52,6 +53,8 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
       // The nonce is claimed by the same commit that stores the intent; a duplicate
       // admission fails here and rolls the whole transaction back.
       await tx.insertIntent(tenant, view.intents.at(-1));
+      await appendAudit(tx, tenant, { actor: req.principal.subject, action: 'intent.admitted',
+        subject: admitted.id, detail: { intent_hash: admitted.intent_hash } });
       return admitted;
     });
     res.json(result);
@@ -70,6 +73,8 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
       try {
         const result = engine.execute({ intent_id: intentId });
         await tx.saveIntent(tenant, view.intents[0]);
+        await appendAudit(tx, tenant, { actor: req.principal.subject, action: 'intent.executed',
+          subject: intentId, detail: { state: result.state } });
         return { result };
       } catch (error) {
         // A denial (expired intent, changed source) is still recorded before the error surfaces.
@@ -102,10 +107,10 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
   // RC3: an ambiguous execution claim blocks retries until an operator confirms that the
   // provider did not complete the request. Nothing can mark an execution completed on the
   // provider's behalf.
-  app.post('/v2/receipts/:id/executions/reconcile', requireScope('trust:execute'), asyncRoute(async (req, res) => {
-    const { outcome, note } = req.body || {};
+  app.post('/v2/receipts/:id/executions/reconcile', requireScope('executions:reconcile'), asyncRoute(async (req, res) => {
+    const { outcome, evidence, note } = req.body || {};
     const result = await reconcileExecution({ store, tenant: req.principal.tenant,
-      intentId: req.params.id, actor: req.principal.subject, outcome, note });
+      intentId: req.params.id, actor: req.principal.subject, outcome, evidence, note });
     if (result.error) throw result.error;
     res.json(result);
   }));
@@ -141,13 +146,25 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
       signed_receipts: true, keys: keyring.list() });
   }));
 
-  app.post('/v2/server-keys/rotate', requireScope('keys:manage'), asyncRoute(async (_req, res) => {
+  app.post('/v2/server-keys/rotate', requireScope('keys:manage'), asyncRoute(async (req, res) => {
     const rotated = keyring.rotate();
+    await store.transaction(tx => appendAudit(tx, req.principal.tenant, { actor: req.principal.subject,
+      action: 'server_key.rotated', subject: rotated.key_id, detail: { previous_key_id: rotated.previous_key_id } }));
     res.json({ ...rotated, active_key_id: rotated.key_id });
   }));
 
   app.post('/v2/server-keys/:keyId/revoke', requireScope('keys:manage'), asyncRoute(async (req, res) => {
     if (!/^[0-9a-f]{64}$/.test(req.params.keyId)) throw httpError(400, 'Valid key id required');
-    res.json(keyring.revoke(req.params.keyId));
+    const revoked = keyring.revoke(req.params.keyId);
+    await store.transaction(tx => appendAudit(tx, req.principal.tenant, { actor: req.principal.subject,
+      action: 'server_key.revoked', subject: req.params.keyId }));
+    res.json(revoked);
+  }));
+
+  // RC4 AuditVault: the tenant's hash-chained audit log and its chain verification.
+  app.get('/v2/audit', requireScope('trust:read'), asyncRoute(async (req, res) => {
+    const events = await store.transaction(tx => tx.list(req.principal.tenant, 'audit_events'));
+    events.sort((a, b) => a.seq - b.seq);
+    res.json({ events, chain: verifyAuditChain(events) });
   }));
 }
