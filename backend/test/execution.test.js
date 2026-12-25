@@ -6,14 +6,14 @@ import { startApp, signedIntent } from './support/fixture.mjs';
 import { promptHash, verifyExecutionAttestation } from '../src/trust/protocol.js';
 
 // A real local HTTP server stands in for Ollama: the route makes a real fetch to it.
-async function startFakeOllama({ fail = false } = {}) {
+async function startFakeOllama({ fail = false, status = 500 } = {}) {
   const requests = [];
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
       requests.push({ url: req.url, body: JSON.parse(body || '{}') });
-      if (fail) { res.writeHead(500); res.end('upstream error'); return; }
+      if (fail) { res.writeHead(status); res.end('upstream error'); return; }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ message: { content: 'Use exponential backoff.' }, done: true,
         prompt_eval_count: 42, eval_count: 7 }));
@@ -88,8 +88,8 @@ test('an intent without a signed execution binding cannot reach the model', asyn
   } finally { await app.close(); await ollama.close(); }
 });
 
-test('a failed model call releases the claim so the intent can be retried', async () => {
-  const failing = await startFakeOllama({ fail: true });
+test('a provider rejection (4xx) releases the claim so the intent can be retried', async () => {
+  const failing = await startFakeOllama({ fail: true, status: 400 });
   const app = await startApp({ config: { enableOllama: true, ollamaUrl: failing.url } });
   try {
     const { intentId } = await setup(app, { model: 'llama3.2:1b',

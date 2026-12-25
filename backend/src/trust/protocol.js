@@ -252,7 +252,8 @@ export function createTrustEngine(db, options = {}) {
     if(!record) fail('Unknown intent',404);
     return {intent_id:record.id,state:record.state,verification:verifyRecord(record),
       proof:record.proof||null,attestation:record.attestation ?? null,
-      execution:record.execution_result ?? null,events:record.events};
+      execution:record.execution_result ?? null,execution_claim:record.execution_claim ?? null,
+      events:record.events};
   }
   return {registerAgent,admit,execute,verify,
     listAgents:()=>db.trust_agents.map(({id,name,public_key,created_at})=>({id,name,public_key,created_at})),

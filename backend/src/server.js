@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 import { fileURLToPath } from 'node:url';
 import { createJsonStore } from './storage/json-store.js';
 import { createPgStore } from './storage/pg-store.js';
+import { runMigrations } from './storage/pg-roles.js';
 import { createAuth } from './auth.js';
 import { createKeyring } from './trust/keyring.js';
 import { createContextodianApp } from './app.js';
@@ -16,10 +17,26 @@ const dataDir = process.env.DATA_DIR || './data';
 const workspaceTenant = process.env.CONTEXTODIAN_TENANT || 'default';
 
 // PostgreSQL when DATABASE_URL is set (multi-process, transactional), JSON file otherwise (single process).
-const store = process.env.DATABASE_URL
-  ? await createPgStore({ connectionString: process.env.DATABASE_URL,
-    poolMax: Number(process.env.CONTEXTODIAN_PG_POOL_MAX || 10) })
-  : createJsonStore({ dataDir, defaultTenant: workspaceTenant });
+//
+// RC3 roles: DATABASE_URL is the restricted runtime role (NOSUPERUSER NOBYPASSRLS).
+// CONTEXTODIAN_MIGRATION_DATABASE_URL, if given, is the owner role used only for
+// migrations and grants before the store opens. The runtime role must not be able to
+// bypass row-level security; CONTEXTODIAN_ALLOW_PRIVILEGED_DB=1 is an explicit local-dev
+// opt-out and prints a warning.
+let store;
+if (process.env.DATABASE_URL) {
+  if (process.env.CONTEXTODIAN_MIGRATION_DATABASE_URL) {
+    const migration = await runMigrations({ adminUrl: process.env.CONTEXTODIAN_MIGRATION_DATABASE_URL,
+      appRole: process.env.CONTEXTODIAN_APP_ROLE || null });
+    console.log('Contextodian migrations applied:', JSON.stringify(migration));
+  }
+  const allowPrivileged = process.env.CONTEXTODIAN_ALLOW_PRIVILEGED_DB === '1';
+  if (allowPrivileged) console.warn('CONTEXTODIAN_ALLOW_PRIVILEGED_DB=1: database privilege validation is disabled');
+  store = await createPgStore({ connectionString: process.env.DATABASE_URL,
+    poolMax: Number(process.env.CONTEXTODIAN_PG_POOL_MAX || 10), validatePrivileges: !allowPrivileged });
+} else {
+  store = createJsonStore({ dataDir, defaultTenant: workspaceTenant });
+}
 
 const keyring = createKeyring({ dataDir });
 const config = {
@@ -28,7 +45,9 @@ const config = {
   allowProofExport: process.env.CONTEXTODIAN_ALLOW_PROOF_EXPORT === '1',
   enableOllama: process.env.ENABLE_OLLAMA === '1',
   ollamaUrl: process.env.OLLAMA_URL || 'http://localhost:11434',
-  version: '3.0.0-rc2'
+  executionLeaseMs: Number(process.env.CONTEXTODIAN_EXECUTION_LEASE_MS || 30000),
+  executionTimeoutMs: Number(process.env.CONTEXTODIAN_EXECUTION_TIMEOUT_MS || 60000),
+  version: '3.0.0-rc3'
 };
 const auth = createAuth({ workspaceKey: key, workspaceTenant, store,
   rateLimitPerMinute: Number(process.env.CONTEXTODIAN_RATE_LIMIT_PER_MIN || 120) });

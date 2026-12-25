@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { createPgStore } from '../src/storage/pg-store.js';
+import { checkRuntimePrivileges, runMigrations } from '../src/storage/pg-roles.js';
 import { createJsonStore } from '../src/storage/json-store.js';
 import { migrateJsonState, validateJsonState } from '../src/storage/migrate-json.js';
 import { startApp, signedIntent } from './support/fixture.mjs';
@@ -19,9 +20,23 @@ const connectionString = process.env.CONTEXTODIAN_TEST_DATABASE_URL || process.e
 const skip = connectionString ? false : 'DATABASE_URL not set; PostgreSQL tests skipped';
 const backendRoot = fileURLToPath(new URL('..', import.meta.url));
 
+const freePort = () => new Promise((resolve, reject) => {
+  const socket = createServer();
+  socket.on('error', reject);
+  socket.listen(0, '127.0.0.1', () => { const p = socket.address().port; socket.close(() => resolve(p)); });
+});
+
+async function waitForHealth(host, ms = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    try { if ((await fetch(host + '/health')).ok) return true; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
 async function reset() {
-  const store = await createPgStore({ connectionString }); // applies migrations
-  await store.close();
+  await runMigrations({ adminUrl: connectionString }); // owner role applies migrations
   const pool = new pg.Pool({ connectionString });
   try {
     await pool.query('TRUNCATE contextodian_records, contextodian_intents, contextodian_api_keys');
@@ -76,7 +91,7 @@ test('postgres: row-level security enforces tenant isolation for a non-superuser
   });
   await owner.close();
 
-  const restricted = await createPgStore({ connectionString: restrictedUrl, migrate: false });
+  const restricted = await createPgStore({ connectionString: restrictedUrl });
   try {
     // Through the store both tenants see only their own rows.
     assert.deepEqual((await restricted.transaction(tx => tx.list('acme', 'sources'))).map(x => x.id), ['a1']);
@@ -154,16 +169,12 @@ test('postgres: two server processes share one nonce claim and one execution', {
   await reset();
   const dataDir = mkdtempSync(join(tmpdir(), 'contextodian-mp-'));
   const key = 'multiprocess-test-' + randomUUID();
-  const freePort = () => new Promise((resolve, reject) => {
-    const socket = createServer();
-    socket.on('error', reject);
-    socket.listen(0, '127.0.0.1', () => { const p = socket.address().port; socket.close(() => resolve(p)); });
-  });
   const ports = [await freePort(), await freePort()];
   const children = ports.map(port => spawn(process.execPath, ['src/server.js'], {
     cwd: backendRoot, stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, DATABASE_URL: connectionString, DATA_DIR: dataDir, PORT: String(port),
-      CONTEXTODIAN_API_KEY: key, CONTEXTODIAN_RATE_LIMIT_PER_MIN: '1000' }
+      CONTEXTODIAN_API_KEY: key, CONTEXTODIAN_RATE_LIMIT_PER_MIN: '1000',
+      CONTEXTODIAN_ALLOW_PRIVILEGED_DB: '1' } // the test database user is a superuser
   }));
   let stderr = '';
   children.forEach(child => child.stderr.on('data', chunk => { stderr += chunk.toString().slice(0, 500); }));
@@ -323,4 +334,97 @@ test('postgres: tenant API keys are isolated and the intent survives a server re
     assert.equal(verified.data.verification.ok, true);
     assert.equal(verified.data.verification.signed_receipt, true);
   } finally { await app2.close(); await store2.close(); }
+});
+
+
+test('postgres: migrations and grants run as the owner role; the runtime role is validated', { skip }, async () => {
+  await reset();
+  const admin = new pg.Pool({ connectionString });
+  try {
+    await admin.query(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_runtime_test') THEN
+        CREATE ROLE contextodian_runtime_test LOGIN PASSWORD 'runtime_pw' NOSUPERUSER NOBYPASSRLS;
+      END IF; END $$;`);
+  } finally { await admin.end(); }
+
+  // The owner role applies migrations and grants the runtime role its table privileges.
+  const migrated = await runMigrations({ adminUrl: connectionString, appRole: 'contextodian_runtime_test' });
+  assert.equal(Array.isArray(migrated.applied), true);
+  assert.equal(migrated.granted_role, 'contextodian_runtime_test');
+
+  // The superuser connection is rejected by the privilege check.
+  const superPool = new pg.Pool({ connectionString });
+  try {
+    const check = await checkRuntimePrivileges(superPool);
+    assert.equal(check.ok, false);
+    assert.match(check.reason, /superuser or has BYPASSRLS/);
+  } finally { await superPool.end(); }
+  await assert.rejects(createPgStore({ connectionString, validatePrivileges: true }),
+    /Database privilege check failed/);
+
+  // The restricted runtime role passes the check and can read and write its tenant's rows.
+  const url = new URL(connectionString);
+  url.username = 'contextodian_runtime_test';
+  url.password = 'runtime_pw';
+  const store = await createPgStore({ connectionString: url.toString(), validatePrivileges: true });
+  try {
+    const check = await checkRuntimePrivileges(new pg.Pool({ connectionString: url.toString() }));
+    assert.equal(check.ok, true);
+    assert.equal(check.role, 'contextodian_runtime_test');
+    await store.transaction(tx => tx.insert('acme', 'sources', { id: 'rt1', name: 'doc', text: 'Retry.' }));
+    assert.deepEqual((await store.transaction(tx => tx.list('acme', 'sources'))).map(x => x.id), ['rt1']);
+  } finally { await store.close(); }
+});
+
+test('postgres: server refuses to start with a privileged database role and runs with split roles', { skip }, async () => {
+  await reset();
+  const admin = new pg.Pool({ connectionString });
+  try {
+    await admin.query(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_runtime_test') THEN
+        CREATE ROLE contextodian_runtime_test LOGIN PASSWORD 'runtime_pw' NOSUPERUSER NOBYPASSRLS;
+      END IF; END $$;`);
+  } finally { await admin.end(); }
+  const url = new URL(connectionString);
+  url.username = 'contextodian_runtime_test';
+  url.password = 'runtime_pw';
+  const runtimeUrl = url.toString();
+  const dataDir = mkdtempSync(join(tmpdir(), 'contextodian-roles-'));
+  const key = 'roles-test-' + randomUUID();
+
+  const spawnServer = async (env) => {
+    const port = await freePort();
+    const child = spawn(process.execPath, ['src/server.js'], { cwd: backendRoot, stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, DATA_DIR: dataDir, PORT: String(port), CONTEXTODIAN_API_KEY: key, ...env } });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk.toString().slice(0, 2000); });
+    return { child, host: 'http://127.0.0.1:' + port, stderr: () => stderr };
+  };
+
+  // A superuser runtime role is refused.
+  const privileged = await spawnServer({ DATABASE_URL: connectionString });
+  const privilegedExit = await new Promise(resolve => {
+    if (privileged.child.exitCode !== null) return resolve(privileged.child.exitCode);
+    privileged.child.on('exit', code => resolve(code));
+    setTimeout(() => { privileged.child.kill('SIGTERM'); resolve('still-running'); }, 8000);
+  });
+  assert.notEqual(privilegedExit, 0);
+  assert.match(privileged.stderr(), /privilege check failed/i);
+  assert.equal(await waitForHealth(privileged.host, 300), false);
+
+  // Split roles: the owner URL runs migrations, the restricted role serves requests.
+  const running = await spawnServer({ DATABASE_URL: runtimeUrl,
+    CONTEXTODIAN_MIGRATION_DATABASE_URL: connectionString, CONTEXTODIAN_APP_ROLE: 'contextodian_runtime_test' });
+  try {
+    assert.equal(await waitForHealth(running.host), true, running.stderr());
+    const created = await fetch(running.host + '/v1/sources', { method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + key },
+      body: JSON.stringify({ name: 'doc', text: 'Retry with backoff.' }) });
+    assert.equal(created.status, 201);
+    const listed = await (await fetch(running.host + '/v1/sources',
+      { headers: { Authorization: 'Bearer ' + key } })).json();
+    assert.equal(listed.length, 1);
+    const health = await (await fetch(running.host + '/health')).json();
+    assert.equal(health.storage, 'postgres');
+  } finally { running.child.kill('SIGTERM'); }
 });

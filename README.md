@@ -73,6 +73,38 @@ The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, register
 
 See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Since RC1, executed receipts are **signed by the server Ed25519 key** and can be verified offline against its pinned fingerprint; VERIFIED still does **not** prove factual correctness.
 
+## Ultimate MAX RC3 — production assurance
+
+RC3 closes the three release blockers found in RC2 and adds the role split the Docker stack was missing. Tests are in `backend/test/`.
+
+### Split database roles and startup privilege validation
+
+- `DATABASE_URL` is now the **restricted runtime role** (`NOSUPERUSER NOBYPASSRLS`). Migrations and grants run separately: `CONTEXTODIAN_MIGRATION_DATABASE_URL` (owner/admin) via `node src/migrate.js`, or the one-shot `migrate` service in `docker-compose.yml`.
+- `createPgStore` never migrates. With `validatePrivileges` (the server default) startup fails when the runtime role is a superuser or has `BYPASSRLS`, or when row-level security is not enabled and forced on the tenant tables. `CONTEXTODIAN_ALLOW_PRIVILEGED_DB=1` is an explicit local-dev opt-out that logs a warning.
+- `docker-compose.yml` now runs three roles: the Postgres bootstrap user (`contextodian_admin`, owner), the restricted `contextodian_app` role created by `docker/postgres-init.sh`, and the API, which connects as `contextodian_app` after the `migrate` service completes.
+
+### Durable execution claims, fencing and crash recovery
+
+`src/trust/execution.js` stores an explicit execution state on the intent row:
+
+| Phase | Meaning | What a new request may do |
+| --- | --- | --- |
+| `claimed` (lease live) | a worker reserved the execution, has not contacted the provider | 409, wait |
+| `claimed` (lease expired) | the worker crashed before sending | take over with a new fencing token |
+| `sending` (lease expired) | the worker may have reached the provider | becomes `ambiguous`, 409 |
+| `ambiguous` | the provider may have executed | 409 until an operator reconciles |
+| no claim + `execution_result` | completed and attested | 409, already recorded |
+
+- Every claim has a random fencing token and a lease (`CONTEXTODIAN_EXECUTION_LEASE_MS`, default 30 s). A worker whose token was superseded cannot write the execution; moving a claim to `ambiguous` rotates the token.
+- A definite failure — connection refused, DNS failure, provider 4xx — releases the claim so the intent can be retried. A timeout, aborted request, reset, provider 5xx or unreadable response is **ambiguous**: the intent stays blocked, because the provider may have executed it.
+- Reconciliation: `POST /v2/receipts/:id/executions/reconcile` with `{ "outcome": "failed", "note": "..." }` (scope `trust:execute`) records who confirmed the provider did not complete the request and releases the claim. Nothing can mark an execution completed on the provider's behalf; `outcome: "completed"` is refused.
+- `GET /v2/receipts/:id/verify` now also returns `execution_claim` (current phase) and `execution` (recorded result).
+
+### CI
+
+- New `docker` job: `docker compose up --build`, signed-intent smoke (`scripts/compose-smoke.mjs setup`), `docker compose restart api`, then `verify` — source, receipt, signature and one-time execution must survive the restart.
+- New `sbom` job: CycloneDX SBOM for backend, frontend and mcp-server uploaded as an artifact.
+
 ## Ultimate MAX RC2 — database-enforced isolation, key lifecycle, bound model execution
 
 RC2 builds on RC1 (same draft PR). Every item below is covered by tests in `backend/test/`.

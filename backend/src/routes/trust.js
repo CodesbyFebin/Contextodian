@@ -1,4 +1,5 @@
 import { createTrustEngine } from '../trust/protocol.js';
+import { reconcileExecution } from '../trust/execution.js';
 import { requireScope } from '../auth.js';
 import { asyncRoute, httpError } from '../http-error.js';
 
@@ -96,6 +97,17 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
       return createTrustEngine(view, trustOptions(tenant)).verify(record.id);
     });
     res.json(verification);
+  }));
+
+  // RC3: an ambiguous execution claim blocks retries until an operator confirms that the
+  // provider did not complete the request. Nothing can mark an execution completed on the
+  // provider's behalf.
+  app.post('/v2/receipts/:id/executions/reconcile', requireScope('trust:execute'), asyncRoute(async (req, res) => {
+    const { outcome, note } = req.body || {};
+    const result = await reconcileExecution({ store, tenant: req.principal.tenant,
+      intentId: req.params.id, actor: req.principal.subject, outcome, note });
+    if (result.error) throw result.error;
+    res.json(result);
   }));
 
   app.get('/v2/receipts/:id/export', requireScope('trust:read'), asyncRoute(async (req, res) => {

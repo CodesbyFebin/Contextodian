@@ -18,7 +18,8 @@ export async function startApp({ dataDir, workspaceKey, rateLimitPerMinute = 100
   const keyring = createKeyring({ dataDir });
   const auth = createAuth({ workspaceKey, workspaceTenant: 'default', store, rateLimitPerMinute });
   const config = { maxTokens: 4000, allowProofExport: false, enableOllama: false,
-    ollamaUrl: 'http://127.0.0.1:11434', version: '3.0.0-rc2-test', ...overrides };
+    ollamaUrl: 'http://127.0.0.1:11434', executionLeaseMs: 30000, executionTimeoutMs: 60000,
+    version: '3.0.0-rc3-test', ...overrides };
   const app = createContextodianApp({ store, auth, keyring, config });
   const server = await new Promise(resolve => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));

@@ -92,3 +92,47 @@ jobs:
         working-directory: mcp-server
       - run: npm audit --omit=dev --audit-level=high
         working-directory: mcp-server
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Write compose env
+        run: |
+          cat > .env <<'EOF'
+          CONTEXTODIAN_API_KEY=compose-smoke-key-0123456789abcdef
+          POSTGRES_ADMIN_PASSWORD=compose_admin_pw_0123456789
+          POSTGRES_APP_PASSWORD=compose_app_pw_0123456789
+          EOF
+      - run: docker compose up -d --build
+      - run: node scripts/compose-smoke.mjs setup /tmp/compose-state.json
+      - run: docker compose restart api
+      - run: node scripts/compose-smoke.mjs verify /tmp/compose-state.json
+      - if: always()
+        run: docker compose logs --no-color | tail -n 120
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --omit=dev
+        working-directory: backend
+      - run: npm sbom --sbom-format=cyclonedx > ../sbom-backend.cdx.json
+        working-directory: backend
+      - run: npm ci --omit=dev
+        working-directory: frontend
+      - run: npm sbom --sbom-format=cyclonedx > ../sbom-frontend.cdx.json
+        working-directory: frontend
+      - run: npm ci --omit=dev
+        working-directory: mcp-server
+      - run: npm sbom --sbom-format=cyclonedx > ../sbom-mcp-server.cdx.json
+        working-directory: mcp-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contextodian-sbom-cyclonedx
+          path: sbom-*.cdx.json

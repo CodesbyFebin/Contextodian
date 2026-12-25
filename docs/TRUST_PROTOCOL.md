@@ -53,6 +53,28 @@ An intent may include one more signed field:
 
 The recorded result is `record.execution_result = { model, prompt_hash, max_output_tokens, output_digest, done, completed_at, attestation }` where `output_digest = sha256("contextodian/output/v1\n" + answer)` and the attestation is an Ed25519 signature over a canonical payload binding `key_id`, `intent_id`, `tenant_id`, model, prompt hash, output limit, output digest and the receipt key id. Receipt verification adds `checks.execution_attestation`. An execution attestation proves which model was asked, with which prompt, and what output was recorded; it does not prove the output is correct.
 
+## Execution state machine (RC3)
+
+A model execution is a durable, leased, fenced state stored on the intent row (`src/trust/execution.js`):
+
+    claimed --markSending--> sending --response--> execution_result (attested)
+       |                        |
+       | lease expired          | lease expired / timeout / reset / 5xx / unreadable body
+       v                        v
+    recoverable claim        ambiguous (blocked)
+                                |
+                                | operator reconcile: outcome "failed"
+                                v
+                              claim cleared, retry allowed
+
+- Each claim has a fencing token and a lease. A worker that lost its lease writes nothing: the token check on `finalizeExecution` rejects it. Becoming `ambiguous` rotates the token.
+- `not_sent` failures (connection refused, DNS failure, provider 4xx) release the claim. Everything else after the request was sent is ambiguous and blocks retries.
+- Reconciliation is the only way out of `ambiguous`: `POST /v2/receipts/:id/executions/reconcile` with `{"outcome":"failed"}` records the actor and time and releases the claim. A completed execution cannot be reconstructed or marked complete by an operator.
+
+## Database roles (RC3)
+
+The runtime connection (`DATABASE_URL`) must be a role without `SUPERUSER` and without `BYPASSRLS`, and the server refuses to start otherwise. Migrations and the grants for the runtime role run with a separate owner connection (`CONTEXTODIAN_MIGRATION_DATABASE_URL`, `node src/migrate.js`).
+
 ## Signing-key lifecycle (RC2)
 
 Keys are kept in `DATA_DIR/server-keys/<key_id>.json` with a status of `active`, `retired` or `revoked`. One key is active at a time. `POST /v2/server-keys/rotate` creates a new active key and retires the previous one; `POST /v2/server-keys/:keyId/revoke` revokes a key (the only active key cannot be revoked). Receipts are verified with the key named by `attestation.key_id`, so:
@@ -87,4 +109,6 @@ Done in RC1: scoped per-tenant API keys, PostgreSQL transactional persistence wi
 
 Done in RC2: row-level security, JSON-to-PostgreSQL migration with rollback, signing-key rotation/revocation with historical verification, model execution bound to the signed intent with one-time execution attestation, multi-process concurrency tests, Vite advisory resolved.
 
-Still open: externally anchored timestamps (RFC 3161), per-source ACLs, audit-grade DLP/redaction, TLS termination, real tokenizer evaluation, model-specific context routing, cross-node cache, browser E2E tests, SBOM/provenance, OpenTelemetry, and an externally audited policy engine.
+Done in RC3: split database roles with startup privilege validation, Docker RLS enforcement, durable execution claims with fencing, crash recovery and ambiguous-failure handling, Docker Compose restart smoke test in CI, CycloneDX SBOM in CI.
+
+Still open: externally anchored timestamps (RFC 3161), per-source ACLs, audit-grade DLP/redaction, TLS termination, real tokenizer evaluation, model-specific context routing, cross-node cache, browser E2E and accessibility tests, signed provenance/reproducible builds, OpenTelemetry, audit-log export, performance benchmarks, and an externally audited policy engine.

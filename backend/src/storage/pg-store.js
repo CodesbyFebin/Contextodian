@@ -1,19 +1,25 @@
 import pg from 'pg';
 import { httpError } from '../http-error.js';
-import { applyMigrations } from './migrate.js';
+import { checkRuntimePrivileges } from './pg-roles.js';
 
 const { Pool } = pg;
 
 // PostgreSQL store. Each call runs inside a transaction on one pooled client; the same
 // repository API as the JSON store, with tenant_id in every predicate AND a
 // transaction-local RLS setting (contextodian.tenant_id) enforced by the database.
-export async function createPgStore({ connectionString, poolMax = 10, migrate = true }) {
+//
+// RC3: this connection never applies migrations. Migrations and role grants run with the
+// owner role through src/migrate.js. With validatePrivileges the store refuses to start
+// when the runtime role could bypass row-level security.
+export async function createPgStore({ connectionString, poolMax = 10, validatePrivileges = false }) {
   if (!connectionString) throw Error('DATABASE_URL is required for the PostgreSQL store');
   const pool = new Pool({ connectionString, max: poolMax });
   pool.on('error', error => console.error('postgres pool error:', error.message));
-  if (migrate) {
-    const client = await pool.connect();
-    try { await applyMigrations(client); } finally { client.release(); }
+  if (validatePrivileges) {
+    let check;
+    try { check = await checkRuntimePrivileges(pool); }
+    catch (error) { await pool.end(); throw Error('Database privilege check failed: ' + error.message); }
+    if (!check.ok) { await pool.end(); throw Error('Database privilege check failed: ' + check.reason); }
   }
 
   function makeTx(client) {

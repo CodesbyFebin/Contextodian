@@ -8,6 +8,7 @@
 // transaction; on any error nothing is written and the command exits non-zero.
 import { readFileSync } from 'node:fs';
 import { createPgStore } from '../src/storage/pg-store.js';
+import { runMigrations } from '../src/storage/pg-roles.js';
 import { migrateJsonState, validateJsonState } from '../src/storage/migrate-json.js';
 
 const args = process.argv.slice(2);
@@ -24,6 +25,8 @@ if (!statePath || !databaseUrl || args.includes('--help')) {
 
 try {
   const state = validateJsonState(JSON.parse(readFileSync(statePath, 'utf8')));
+  // The connection string given here is an owner/admin URL: it applies migrations first.
+  await runMigrations({ adminUrl: databaseUrl });
   const store = await createPgStore({ connectionString: databaseUrl });
   try {
     const result = await migrateJsonState({ state, store, dryRun, defaultTenant });
