@@ -32,7 +32,7 @@ Base for this round: RC4 commit `9824545`.
 - `cd backend && npm test` — 66 tests: 55 pass, 11 PostgreSQL tests skipped without `DATABASE_URL`.
 - `cd backend && DATABASE_URL=… npm test` — 66 tests, all pass (PostgreSQL 19 embedded server, Node 20.20.2 sandbox).
 - `test/audit.test.js` (4 tests), `test/pg.test.js` (11 tests incl. concurrent audit appends and the two-process chain check).
-- CI on the RC5 commit: backend (22, 24), postgres service, frontend, mcp, sdk, security, docker, sbom.
+- CI on the RC5 commit 5fefb14 (run 51858378663), 9/9 jobs green: backend (Node 22), backend (Node 24), postgres (postgres:16 service, 66 tests, 66 pass, 0 skipped), frontend, mcp, sdk, security, docker (compose up + restart smoke), sbom. An earlier run on 92532b1 failed the docker job because the migration did not grant the runtime role on the new audit tables; fixed in 5fefb14.
 
 ## Not done in RC5
 
