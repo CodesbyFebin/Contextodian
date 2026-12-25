@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { httpError } from '../http-error.js';
 import { checkRuntimePrivileges } from './pg-roles.js';
+import { AUDIT_GENESIS } from '../audit.js';
 
 const { Pool } = pg;
 
@@ -108,6 +109,51 @@ export async function createPgStore({ connectionString, poolMax = 10, validatePr
       listApiKeys: async tenant => rows(tenant,
         `SELECT key_hash, id, tenant_id, subject, scopes, created_at, revoked_at
            FROM contextodian_api_keys WHERE tenant_id = $1 ORDER BY created_at, id`, [tenant]),
+      // RC5 AuditVault: the per-tenant head row is locked FOR UPDATE, so concurrent
+      // appends take distinct sequence numbers; PRIMARY KEY (tenant_id, seq) backs it up.
+      auditLockHead: async tenant => {
+        await client.query("SELECT set_config('contextodian.tenant_id', $1, true)", [tenant]);
+        await client.query(
+          `INSERT INTO contextodian_audit_heads (tenant_id, seq, hash) VALUES ($1, 0, $2)
+           ON CONFLICT (tenant_id) DO NOTHING`, [tenant, AUDIT_GENESIS]);
+        const head = (await client.query(
+          `SELECT seq, hash FROM contextodian_audit_heads WHERE tenant_id = $1 FOR UPDATE`, [tenant])).rows[0];
+        return { seq: Number(head.seq), hash: head.hash };
+      },
+      auditHead: async tenant => {
+        const head = (await rows(tenant,
+          `SELECT seq, hash FROM contextodian_audit_heads WHERE tenant_id = $1`, [tenant]))[0];
+        return head ? { seq: Number(head.seq), hash: head.hash } : { seq: 0, hash: AUDIT_GENESIS };
+      },
+      auditInsert: async (tenant, event) => {
+        const inserted = await rows(tenant,
+          `INSERT INTO contextodian_audit_events
+             (tenant_id, seq, id, at, actor, action, subject, prev_hash, hash, doc)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           ON CONFLICT (tenant_id, seq) DO NOTHING RETURNING seq`,
+          [tenant, event.seq, event.id, event.at, event.actor, event.action, event.subject,
+            event.prev_hash, event.hash, JSON.stringify(event)]);
+        if (!inserted.length) throw httpError(409, 'Audit sequence conflict');
+        await rows(tenant,
+          `UPDATE contextodian_audit_heads SET seq = $2, hash = $3, updated_at = now() WHERE tenant_id = $1`,
+          [tenant, event.seq, event.hash]);
+        return event;
+      },
+      auditList: async (tenant, { after = 0, limit = 100 } = {}) => (await rows(tenant,
+        `SELECT doc FROM contextodian_audit_events
+          WHERE tenant_id = $1 AND seq > $2 ORDER BY seq LIMIT $3`, [tenant, after, limit])).map(r => r.doc),
+      auditInsertCheckpoint: async (tenant, checkpoint) => {
+        const doc = { id: checkpoint.id, ...checkpoint };
+        await rows(tenant,
+          `INSERT INTO contextodian_audit_checkpoints (id, tenant_id, seq, hash, key_id, created_at, doc)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [doc.id, tenant, checkpoint.payload.seq, checkpoint.payload.hash, checkpoint.key_id,
+            checkpoint.at, JSON.stringify(doc)]);
+        return doc;
+      },
+      auditListCheckpoints: async tenant => (await rows(tenant,
+        `SELECT doc FROM contextodian_audit_checkpoints WHERE tenant_id = $1 ORDER BY seq, created_at`,
+        [tenant])).map(r => r.doc),
       revokeApiKey: async (tenant, id) => (await rows(tenant,
         `UPDATE contextodian_api_keys SET revoked_at = now()
           WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING id`, [tenant, id]

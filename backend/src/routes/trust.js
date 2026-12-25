@@ -161,10 +161,54 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
     res.json(revoked);
   }));
 
-  // RC4 AuditVault: the tenant's hash-chained audit log and its chain verification.
+  // RC5 AuditVault: paginated, tenant-bound, hash-chained audit log.
   app.get('/v2/audit', requireScope('trust:read'), asyncRoute(async (req, res) => {
-    const events = await store.transaction(tx => tx.list(req.principal.tenant, 'audit_events'));
-    events.sort((a, b) => a.seq - b.seq);
-    res.json({ events, chain: verifyAuditChain(events) });
+    const tenant = req.principal.tenant;
+    const after = Math.max(0, Number.parseInt(req.query.after ?? '0', 10) || 0);
+    const limit = Math.min(500, Math.max(1, Number.parseInt(req.query.limit ?? '100', 10) || 100));
+    const { events, head } = await store.transaction(async tx => ({
+      events: await tx.auditList(tenant, { after, limit }),
+      head: await tx.auditHead(tenant)
+    }));
+    res.json({ events, head, chain: verifyAuditChain(events, tenant, { fromSeq: after + 1 }),
+      next_after: events.length ? Number(events.at(-1).seq) : after, has_more: events.length === limit });
+  }));
+
+  // Signed checkpoint of the current chain head: an independent verifier that keeps this
+  // JSON can detect a rewritten or truncated tail later.
+  app.post('/v2/audit/checkpoint', requireScope('keys:manage'), asyncRoute(async (req, res) => {
+    const tenant = req.principal.tenant;
+    const checkpoint = await store.transaction(async tx => {
+      const head = await tx.auditLockHead(tenant);
+      const signed = keyring.activeSigner().attestCheckpoint({ tenant_id: tenant, seq: head.seq,
+        hash: head.hash, at: new Date().toISOString() });
+      await tx.auditInsertCheckpoint(tenant, signed);
+      await appendAudit(tx, tenant, { actor: req.principal.subject, action: 'audit.checkpoint.created',
+        subject: signed.id, detail: { seq: head.seq, hash: head.hash, key_id: signed.key_id } });
+      return signed;
+    });
+    res.json(checkpoint);
+  }));
+
+  app.get('/v2/audit/checkpoints', requireScope('trust:read'), asyncRoute(async (req, res) => {
+    res.json(await store.transaction(tx => tx.auditListCheckpoints(req.principal.tenant)));
+  }));
+
+  // Paginated audit export for offline verification with cli/verify-audit.mjs.
+  app.get('/v2/audit/export', requireScope('trust:read'), asyncRoute(async (req, res) => {
+    const tenant = req.principal.tenant;
+    const after = Math.max(0, Number.parseInt(req.query.after ?? '0', 10) || 0);
+    const limit = Math.min(1000, Math.max(1, Number.parseInt(req.query.limit ?? '1000', 10) || 1000));
+    const payload = await store.transaction(async tx => {
+      const events = await tx.auditList(tenant, { after, limit });
+      const head = await tx.auditHead(tenant);
+      const checkpoints = await tx.auditListCheckpoints(tenant);
+      // The newest checkpoint is always exported: a head behind it is the tail-deletion signal.
+      const checkpoint = checkpoints.at(-1) ?? null;
+      return { protocol: 'contextodian/audit-export/v1', tenant_id: tenant, from_seq: after + 1,
+        events, head, checkpoint };
+    });
+    payload.server_public_key = payload.checkpoint ? keyring.publicKeyFor(payload.checkpoint.key_id) : null;
+    res.json(payload);
   }));
 }

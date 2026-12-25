@@ -53,6 +53,12 @@ An intent may include one more signed field:
 
 The recorded result is `record.execution_result = { model, prompt_hash, max_output_tokens, output_digest, done, completed_at, attestation }` where `output_digest = sha256("contextodian/output/v1\n" + answer)` and the attestation is an Ed25519 signature over a canonical payload binding `key_id`, `intent_id`, `tenant_id`, model, prompt hash, output limit, output digest and the receipt key id. Receipt verification adds `checks.execution_attestation`. An execution attestation proves which model was asked, with which prompt, and what output was recorded; it does not prove the output is correct.
 
+## Audit chain (RC4/RC5)
+
+Per-tenant audit events are appended in the same transaction as the action they describe, in `contextodian_audit_events` (PK `tenant_id, seq`) with a head row in `contextodian_audit_heads`. `appendAudit` locks the head row (`SELECT … FOR UPDATE`), so concurrent transactions take distinct sequence numbers.
+
+v2 events hash `{ v: 2, tenant_id, id, seq, at, actor, action, subject, detail, prev_hash }` under `contextodian/audit-v2/v1`; RC4 events (no `version`) keep the v1 hash. Checkpoints are Ed25519 signatures by the server key over `{ tenant_id, seq, hash, key_id, at }` and are exported with the log for offline verification (`cli/verify-audit.mjs`). A verifier that keeps a checkpoint detects a rewritten or truncated tail.
+
 ## Execution state machine (RC3)
 
 A model execution is a durable, leased, fenced state stored on the intent row (`src/trust/execution.js`):

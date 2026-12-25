@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomUUID, sign } from 'node:crypto';
 import { canonical, hash, proofCoreOf } from './protocol.js';
 
 // RC1: receipts are signed by a server-held Ed25519 key. The key id is the SHA-256
@@ -24,6 +24,12 @@ export function createServerSigner({ privateKey, publicKeyJwk }) {
       };
       return { protocol: 'contextodian/receipt/v1', alg: 'Ed25519', key_id: keyId, issued_at, payload,
         signature: signPayload('contextodian/receipt/v1', payload) };
+    },
+    attestCheckpoint({ tenant_id, seq, hash: headHash, at, id = randomUUID() }) {
+      const payload = { protocol: 'contextodian/audit-checkpoint/v1', tenant_id, seq, hash: headHash,
+        key_id: keyId, at };
+      return { id, protocol: 'contextodian/audit-checkpoint/v1', alg: 'Ed25519', key_id: keyId, at,
+        payload, signature: signPayload('contextodian/audit-checkpoint/v1', payload) };
     },
     attestExecution(record, execution) {
       const issued_at = new Date().toISOString();

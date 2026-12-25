@@ -73,6 +73,28 @@ The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, register
 
 See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Since RC1, executed receipts are **signed by the server Ed25519 key** and can be verified offline against its pinned fingerprint; VERIFIED still does **not** prove factual correctness.
 
+## Ultimate MAX RC5 — audit vault hardening
+
+RC5 closes the AuditVault findings from the RC4 review. Tests are in `backend/test/audit.test.js` and `backend/test/pg.test.js`.
+
+### Concurrent appends and sequence uniqueness
+
+- Audit events now live in `contextodian_audit_events` with `PRIMARY KEY (tenant_id, seq)` (migration `003_audit_vault.sql`), and each tenant has a head row in `contextodian_audit_heads`.
+- `appendAudit` takes `SELECT … FOR UPDATE` on the tenant's head row before computing the next sequence, so concurrent PostgreSQL transactions cannot take the same seq. The JSON store serializes transactions and rejects a duplicate seq.
+- Existing RC4 audit events (stored in `contextodian_records`) are copied into the new tables by the migration and keep their v1 hashes.
+
+### Tenant-bound, versioned hashes
+
+- v2 events hash `{ v: 2, tenant_id, id, seq, at, actor, action, subject, detail, prev_hash }` under the domain `contextodian/audit-v2/v1`. The same event under another tenant or with another id has a different hash.
+- `verifyAuditChain(events, tenantId, { fromSeq })` checks sequence continuity, `prev_hash` links and the tenant-bound hash.
+
+### Signed checkpoints, independent anchors and tail deletion
+
+- `POST /v2/audit/checkpoint` (scope `keys:manage`) signs the current head with the active server Ed25519 key: `{ protocol: "contextodian/audit-checkpoint/v1", payload: { tenant_id, seq, hash, key_id, at }, signature }`.
+- `GET /v2/audit/checkpoints` lists them; `GET /v2/audit/export` returns a page of events, the head and the newest checkpoint plus its server public key.
+- `node cli/verify-audit.mjs export.json PINNED_SERVER_KEY_SHA256` verifies the checkpoint signature against the pinned key, the tenant-bound chain, that the checkpoint is in the exported chain, and that the head still reaches the checkpoint (a truncated or rewritten tail is detected).
+- `GET /v2/audit?after=&limit=` is paginated (default 100, max 500) with `head`, `next_after`, `has_more` and a page-level chain check.
+
 ## Ultimate MAX RC4 — independent trust, intelligence and production assurance
 
 RC4 hardens the RC3 execution state machine and privilege checks, and adds the audit log and benchmark tools.

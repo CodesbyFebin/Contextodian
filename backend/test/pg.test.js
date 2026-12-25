@@ -13,6 +13,7 @@ import { checkRuntimePrivileges, runMigrations } from '../src/storage/pg-roles.j
 import { createJsonStore } from '../src/storage/json-store.js';
 import { migrateJsonState, validateJsonState } from '../src/storage/migrate-json.js';
 import { startApp, signedIntent } from './support/fixture.mjs';
+import { appendAudit, verifyAuditChain } from '../src/audit.js';
 
 // Real PostgreSQL tests. They run when DATABASE_URL (or CONTEXTODIAN_TEST_DATABASE_URL)
 // points at a disposable database; otherwise the suite reports them as skipped.
@@ -39,7 +40,7 @@ async function reset() {
   await runMigrations({ adminUrl: connectionString }); // owner role applies migrations
   const pool = new pg.Pool({ connectionString });
   try {
-    await pool.query('TRUNCATE contextodian_records, contextodian_intents, contextodian_api_keys');
+    await pool.query('TRUNCATE contextodian_records, contextodian_intents, contextodian_api_keys,\n      contextodian_audit_events, contextodian_audit_heads, contextodian_audit_checkpoints');
   } finally { await pool.end(); }
 }
 
@@ -213,6 +214,11 @@ test('postgres: two server processes share one nonce claim and one execution', {
     const verified = await request(hosts[1], '/v2/receipts/' + intentId + '/verify');
     assert.equal(verified.data.verification.ok, true);
     assert.equal(verified.data.verification.signed_receipt, true);
+    // Both processes appended audit events; the tenant chain must be one sequence.
+    const audit = await request(hosts[0], '/v2/audit?limit=500');
+    assert.equal(audit.data.chain.ok, true);
+    assert.deepEqual(audit.data.events.map(e => e.seq), audit.data.events.map((_, i) => i + 1));
+    assert.equal(audit.data.head.seq, audit.data.events.length);
   } finally {
     for (const child of children) child.kill('SIGTERM');
   }
@@ -490,4 +496,25 @@ test('postgres: privilege validation rejects escalation paths and unqualified ta
   const wrongSchema = await check('contextodian_runtime_test', 'runtime_pw', { schema: 'not_the_schema' });
   assert.equal(wrongSchema.ok, false);
   assert.match(wrongSchema.reason, /missing from schema "not_the_schema"/);
+});
+
+
+test('postgres: concurrent audit appends take distinct sequence numbers', { skip }, async () => {
+  await reset();
+  const store = await createPgStore({ connectionString });
+  try {
+    // 12 transactions append at the same time; each must take a different seq.
+    const events = await Promise.all(Array.from({ length: 12 }, (_, i) => store.transaction(tx =>
+      appendAudit(tx, 'acme', { actor: 'test', action: 'test.event', detail: { i } }))));
+    assert.deepEqual(events.map(e => e.seq).sort((a, b) => a - b),
+      Array.from({ length: 12 }, (_, i) => i + 1));
+    const list = await store.transaction(tx => tx.auditList('acme', { after: 0, limit: 100 }));
+    assert.equal(list.length, 12);
+    assert.equal(verifyAuditChain(list, 'acme').ok, true);
+    assert.equal((await store.transaction(tx => tx.auditHead('acme'))).seq, 12);
+    // A second tenant has its own independent chain.
+    await store.transaction(tx => appendAudit(tx, 'globex', { actor: 'test', action: 'test.event' }));
+    assert.equal((await store.transaction(tx => tx.auditHead('globex'))).seq, 1);
+    assert.equal((await store.transaction(tx => tx.auditHead('acme'))).seq, 12);
+  } finally { await store.close(); }
 });

@@ -1,13 +1,14 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { httpError } from '../http-error.js';
+import { AUDIT_GENESIS } from '../audit.js';
 
 // Single-process JSON state store with serialized transactions.
 // A transaction snapshots state, applies its work and only publishes it after the
 // atomic file write succeeds. Multi-process deployments must use the PostgreSQL store.
-const COLLECTIONS = ['sources', 'agents', 'marketplace', 'runs', 'trust_agents', 'api_keys', 'audit_events'];
+const COLLECTIONS = ['sources', 'agents', 'marketplace', 'runs', 'trust_agents', 'api_keys', 'audit_events', 'audit_checkpoints'];
 const emptyState = () => ({ version: 3, sources: [], agents: [], marketplace: [], runs: [],
-  trust_agents: [], api_keys: [], intents: [], audit_events: [] });
+  trust_agents: [], api_keys: [], intents: [], audit_events: [], audit_checkpoints: [] });
 const clone = value => value === undefined ? undefined : structuredClone(value);
 
 export function createJsonStore({ dataDir, defaultTenant = 'default' }) {
@@ -94,6 +95,36 @@ export function createJsonStore({ dataDir, defaultTenant = 'default' }) {
         return clone(state.api_keys.at(-1));
       },
       listApiKeys: async tenant => scoped(tenant, 'api_keys').map(clone),
+      // RC5 AuditVault: one serialized transaction per store call, and the sequence check
+      // below rejects a duplicate seq exactly as the PostgreSQL primary key does.
+      auditLockHead: async tenant => {
+        const events = state.audit_events.filter(x => x.tenant_id === tenant);
+        const last = events.reduce((a, b) => (Number(b.seq) > Number(a.seq) ? b : a), { seq: 0, hash: AUDIT_GENESIS });
+        return { seq: Number(last.seq), hash: last.hash };
+      },
+      auditHead: async tenant => {
+        const events = state.audit_events.filter(x => x.tenant_id === tenant);
+        const last = events.reduce((a, b) => (Number(b.seq) > Number(a.seq) ? b : a), { seq: 0, hash: AUDIT_GENESIS });
+        return { seq: Number(last.seq), hash: last.hash };
+      },
+      auditInsert: async (tenant, event) => {
+        if (state.audit_events.some(x => x.tenant_id === tenant && Number(x.seq) === Number(event.seq)))
+          throw httpError(409, 'Audit sequence conflict');
+        state.audit_events.push({ ...clone(event), tenant_id: tenant });
+        markDirty();
+        return clone(event);
+      },
+      auditList: async (tenant, { after = 0, limit = 100 } = {}) => state.audit_events
+        .filter(x => x.tenant_id === tenant && Number(x.seq) > after)
+        .sort((a, b) => a.seq - b.seq).slice(0, limit).map(clone),
+      auditInsertCheckpoint: async (tenant, checkpoint) => {
+        const doc = { id: checkpoint.id, ...clone(checkpoint) };
+        state.audit_checkpoints.push({ ...doc, tenant_id: tenant });
+        markDirty();
+        return doc;
+      },
+      auditListCheckpoints: async tenant => state.audit_checkpoints
+        .filter(x => x.tenant_id === tenant).sort((a, b) => a.seq - b.seq).map(clone),
       revokeApiKey: async (tenant, id) => {
         const key = state.api_keys.find(x => x.tenant_id === tenant && x.id === id);
         if (!key) return false;
