@@ -200,8 +200,8 @@ export function registerTrustRoutes(app, { store, keyring, config }) {
     const after = Math.max(0, Number.parseInt(req.query.after ?? '0', 10) || 0);
     const limit = Math.min(1000, Math.max(1, Number.parseInt(req.query.limit ?? '1000', 10) || 1000));
     const payload = await store.transaction(async tx => {
+      const head = await tx.auditLockHead(tenant);
       const events = await tx.auditList(tenant, { after, limit });
-      const head = await tx.auditHead(tenant);
       const checkpoints = await tx.auditListCheckpoints(tenant);
       // The newest checkpoint is always exported: a head behind it is the tail-deletion signal.
       const checkpoint = checkpoints.at(-1) ?? null;

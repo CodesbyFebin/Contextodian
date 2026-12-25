@@ -37,11 +37,13 @@ export async function appendAudit(tx, tenant, { actor, action, subject = null, d
 // for a page that does not start at 1 the caller cannot know the previous hash, so the
 // first event's prev_hash is only checked when the page starts at genesis.
 export function verifyAuditChain(events, tenantId, { fromSeq = 1 } = {}) {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  if (!Array.isArray(events) || !Number.isSafeInteger(fromSeq) || fromSeq < 1)
+    return { ok: false, reason: 'invalid page', count: 0 };
+  const sorted = events;
   let prev = fromSeq === 1 ? AUDIT_GENESIS : null;
   let expected = fromSeq;
   for (const event of sorted) {
-    if (Number(event.seq) !== expected)
+    if (!event || ![undefined, 1, 2].includes(event.version) || !Number.isSafeInteger(event.seq) || event.seq !== expected)
       return { ok: false, reason: 'sequence gap at seq ' + event.seq, count: sorted.length };
     if (prev !== null && event.prev_hash !== prev)
       return { ok: false, reason: 'chain break at seq ' + event.seq, count: sorted.length };
@@ -71,36 +73,52 @@ export function verifyCheckpoint(checkpoint, publicJwk) {
 //  - the hash chain of the exported events (tenant-bound v2 hashes);
 //  - that the checkpoint's seq/hash matches the exported chain (a truncated or rewritten
 //    tail no longer reaches the checkpoint).
-export function verifyAuditExport(exported, publicJwk, { retained = null } = {}) {
-  const checks = {};
-  checks.protocol = exported?.protocol === 'contextodian/audit-export/v1';
-  checks.checkpoint_signature = verifyCheckpoint(exported?.checkpoint ?? null, publicJwk);
-  checks.checkpoint_tenant = !!exported?.checkpoint &&
-    exported.checkpoint.payload.tenant_id === exported.tenant_id;
-  const events = exported?.events ?? [];
-  const chain = verifyAuditChain(events, exported?.tenant_id, { fromSeq: exported?.from_seq ?? 1 });
-  checks.chain = chain.ok;
-  checks.chain_reason = chain.reason ?? null;
-  if (exported?.checkpoint) {
-    const { seq, hash: checkpointHash } = exported.checkpoint.payload;
-    const atSeq = events.find(e => Number(e.seq) === Number(seq));
-    checks.checkpoint_in_export = !!atSeq && atSeq.hash === checkpointHash;
-    // Tail deletion: the log ends before the checkpoint that was issued for it.
-    checks.no_tail_deletion = Number(exported.head?.seq ?? 0) >= Number(seq);
-  } else {
-    checks.checkpoint_in_export = null;
-    checks.no_tail_deletion = null;
+// A full export is required for independent verification. A page is not evidence
+// of the prefix, and an unsigned head alone cannot prove freshness.
+const digestShape = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const validHead = value => value && Number.isSafeInteger(value.seq) && value.seq >= 0 && digestShape(value.hash);
+function checkpointInChain(checkpoint, tenant, events) {
+  const payload = checkpoint?.payload;
+  return !!(validHead(payload) && payload.tenant_id === tenant &&
+    (payload.seq === 0 ? payload.hash === AUDIT_GENESIS : events[payload.seq - 1]?.hash === payload.hash));
+}
+
+export function verifyAuditExport(exported, publicJwk, { retained } = {}) {
+  try {
+    const events = exported?.events;
+    const tenant = exported?.tenant_id;
+    const chain = verifyAuditChain(events, tenant);
+    const checkpoint = exported?.checkpoint;
+    const full = exported?.from_seq === 1 && Array.isArray(events);
+    const checks = {
+      protocol: exported?.protocol === 'contextodian/audit-export/v1',
+      full_export: full,
+      tenant: typeof tenant === 'string' && tenant.length > 0,
+      checkpoint_signature: verifyCheckpoint(checkpoint, publicJwk),
+      checkpoint_tenant: checkpoint?.payload?.tenant_id === tenant,
+      chain: chain.ok,
+      chain_reason: chain.reason ?? null,
+      checkpoint_in_export: full && checkpointInChain(checkpoint, tenant, events),
+      no_tail_deletion: full && validHead(checkpoint?.payload) && events.length >= checkpoint.payload.seq,
+      head_matches: full && validHead(exported.head) && exported.head.seq === events.length &&
+        exported.head.hash === (events.at(-1)?.hash ?? AUDIT_GENESIS)
+    };
+    if (retained !== undefined && retained !== null) {
+      if (retained.protocol === CHECKPOINT_PROTOCOL) retained = {checkpoint:retained,public_key:publicJwk,pin:hash('signer-key',publicJwk)};
+      // Trust the locally retained checkpoint and its independently pinned key,
+      // not a key or floor selected by the server being audited.
+      checks.retained_signature = verifyCheckpoint(retained?.checkpoint, retained?.public_key);
+      checks.retained_pin = digestShape(retained?.pin) &&
+        hash('signer-key', retained.public_key) === retained.pin;
+      checks.retained_prefix = full && checkpointInChain(retained?.checkpoint, tenant, events);
+      checks.retained_checkpoint_in_chain = checks.retained_prefix;
+      checks.no_rollback = full && validHead(retained?.checkpoint?.payload) && events.length >= retained.checkpoint.payload.seq;
+      checks.no_checkpoint_rollback = validHead(checkpoint?.payload) && validHead(retained?.checkpoint?.payload) &&
+        checkpoint.payload.seq >= retained.checkpoint.payload.seq;
+    }
+    const ok = Object.values(checks).every(v => v === true || v === null);
+    return { ok, rollback_protected: ok && retained !== undefined && retained !== null, checks };
+  } catch {
+    return { ok: false, rollback_protected: false, checks: { malformed_export: true } };
   }
-  if (retained) {
-    // RC6: an independently retained checkpoint. The exported log must still contain the
-    // event that checkpoint commits to, and its head must not be behind the checkpoint:
-    // a rollback to an earlier state (or a rewritten history) fails here.
-    checks.retained_checkpoint_signature = verifyCheckpoint(retained, publicJwk);
-    checks.retained_checkpoint_tenant = retained?.payload?.tenant_id === exported?.tenant_id;
-    const atSeq = events.find(e => Number(e.seq) === Number(retained?.payload?.seq));
-    checks.retained_checkpoint_in_chain = !!atSeq && atSeq.hash === retained.payload.hash;
-    checks.no_rollback = Number(exported?.head?.seq ?? 0) >= Number(retained?.payload?.seq ?? 0);
-  }
-  const ok = Object.values(checks).every(v => v === true || v === null);
-  return { ok, checks };
 }

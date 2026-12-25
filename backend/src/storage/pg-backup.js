@@ -16,20 +16,24 @@ export async function createBackup({ adminUrl }) {
   try {
     const client = await pool.connect();
     try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       const tables = {};
       for (const table of BACKUP_TABLES) {
         const result = await client.query(`SELECT json_agg(row_to_json(t)) AS rows FROM ${table} t`);
         tables[table] = result.rows[0].rows ?? [];
       }
+      await client.query('COMMIT');
       return { protocol: 'contextodian/pg-backup/v1', created_at: new Date().toISOString(),
         tables, counts: Object.fromEntries(BACKUP_TABLES.map(t => [t, tables[t].length])),
         sha256: digestOf(tables) };
-    } finally { client.release(); }
+    } catch (error) { await client.query('ROLLBACK').catch(()=>{}); throw error; } finally { client.release(); }
   } finally { await pool.end(); }
 }
 
 export function verifyBackup(backup) {
   if (!backup || backup.protocol !== 'contextodian/pg-backup/v1' || typeof backup.tables !== 'object') return false;
+  if (!backup.tables || Object.keys(backup.tables).length !== BACKUP_TABLES.length ||
+      BACKUP_TABLES.some(t => !Array.isArray(backup.tables[t]) || backup.counts?.[t] !== backup.tables[t].length)) return false;
   return digestOf(backup.tables) === backup.sha256;
 }
 

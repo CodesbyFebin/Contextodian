@@ -1,36 +1,64 @@
-# RC6 evidence — retained checkpoints, tokenization, backup, metrics
+# Ultimate MAX RC6 — qualification ledger
 
-Branch: `feat/ultimate-3.0-max-rc1` (draft PR #5) · Draft only, no merge, no release.
-Base for this round: RC5 commit `7ce4c64`.
+Baseline: 7ce4c6426628617ce4b4718ae15f6a72f62d275d (RC5, draft PR #5).
+GitHub run 51858731390 had nine successful jobs. RC6 is not release approval.
 
-## RC6 scope tracker
+* Audit verifier requires a complete, ordered chain starting at genesis and a head
+  matching the exported final event. Unknown hash versions fail closed. Existing
+  v1/v2 events and old receipt reconstruction are unchanged. An independent
+  retained anchor blocks rollback and replacement even after a server key rotates.
+* The anchor must be stored outside the audited server's control. Create a JSON
+  document with `checkpoint`, `public_key`, and `pin` (the independently
+  authenticated historical public-key fingerprint). Independently authenticate
+  the new key fingerprint after rotation. Never derive the anchor from an
+  untrusted candidate export. Invoke
+  `node cli/verify-audit.mjs export.json CURRENT_KEY_PIN retained.json`.
+  Without the last argument the legacy CLI verifies integrity, NOT rollback
+  protection. A retained checkpoint proves its prefix, not later unsigned events.
+  Export pages beyond the first must be assembled into a full contiguous export
+  with the final matching head before verification. Retain the anchor securely.
+* RFC 3161: `node cli/timestamp-audit.mjs stamp retained.json response.tsr
+  independently-trusted-ca.pem https://YOUR-TSA` generates a SHA-256 timestamp
+  request with nonce and validates the reply before saving. Use `verify` with
+  the same first three paths to recheck offline. The CA file must be provisioned
+  independently; no self-declared TSA trust. Test uses real OpenSSL TSA signing
+  with a temporary test-only certificate, not a public timestamp authority.
+* Opt-in v1 context/factory request field `tokenizer_model` supports gpt-4,
+  gpt-3.5-turbo, gpt-4o, gpt-4o-mini via pinned js-tiktoken. Unsupported models
+  fail rather than estimate. The result counts serialized context only and
+  selects complete excerpts using query-term coverage. This is a heuristic,
+  not semantic validation. Legacy v2 receipts use the unchanged algorithm.
+* Browser CI runs signed proof flow and axe WCAG 2.0/2.1/2.2 AA tags on all nine
+  views across Chromium, Firefox and WebKit. Automated scans do not certify
+  full WCAG compliance; manual assistive-technology review remains necessary.
+* Reproducible frontend build script compares two clean output trees and packs
+  deterministic tar. CI push job requests GitHub signed artifact provenance.
+* Docker CI tests restoration into a separate PostgreSQL database and compares
+  tenant tables; RLS is checked under the restricted role. Signing-key registry
+  is a separate persistent volume and must be backed up securely with database.
+* `node backend/scripts/model-benchmark.mjs MODEL DIGEST` requires an installed
+  Ollama model and exact digest. Outputs raw/compressed per-case answers,
+  accuracy and provider metrics. No model benchmark result is claimed without
+  execution. It is a small fixed smoke benchmark, not broad quality validation.
 
-| Deliverable | Status | Change / evidence |
-| --- | --- | --- |
-| Independently retained audit checkpoint verification | Done | `verifyAuditExport(..., { retained })` + `cli/verify-audit.mjs export.json PIN [RETAINED.json]`; `audit.test.js` → "a retained checkpoint detects rollback…" |
-| Rollback detection | Done | `retained_checkpoint_in_chain` and `no_rollback` checks; the CLI exits non-zero on a rolled-back export |
-| Historical key rotation compatibility | Done | checkpoints verified with the key named by `key_id` (keyring lookup); a pre-rotation checkpoint still verifies after rotation, fails after revocation — same test |
-| Real RFC 3161 trusted timestamps | Not done | — |
-| Model-specific tokenization | Done | `src/services/tokenizer.js` (js-tiktoken cl100k_base / o200k_base, exact flag, estimate fallback); `POST /v1/tokens/count`; `test/tokenizer.test.js` |
-| Quality-aware truncation | Not done | — |
-| Chromium / Firefox / WebKit E2E | Not done | — |
-| WCAG 2.2 AA accessibility testing | Not done | — |
-| Signed provenance | Not done | CycloneDX SBOM in CI only (RC3) |
-| Reproducible builds | Not done | — |
-| OpenTelemetry | Partial | `GET /metrics` Prometheus counters/durations (local registry, no OTel SDK, no traces) — `test/metrics.test.js` |
-| PostgreSQL backup and restoration | Done | `src/storage/pg-backup.js`, `scripts/pg-backup.mjs`, `scripts/pg-restore.mjs` (checksum-verified, single-transaction restore); `pg.test.js` → "backup and restore reproduce the database…" |
-| Reproducible real-model quality/performance benchmarks | Partial | CPU micro-benchmark from RC4, now with cl100k_base vs estimate counts; no real-model quality or latency runs |
+Local test results and final workflow conclusions must be recorded from actual
+execution, not inferred from the workflow configuration.
+* OpenTelemetry: set `CONTEXTODIAN_OTLP_TRACES_URL` to a trusted collector's
+  OTLP HTTP traces endpoint. Disabled by default. Request spans include method,
+  route template and HTTP status; no raw paths, headers, inputs or tenant IDs.
+  An integration test captures actual exported OTLP data on loopback. Metrics,
+  distributed propagation and production collector qualification are not claimed.
 
-## What was run
+Concurrent successor a6264c1 was preserved as the direct parent; its additional
+token count endpoint, Prometheus metrics and logical backup/restore utilities
+remain available. See RC6_PREDECESSOR_EVIDENCE.md for its original reported
+results. Logical backup now uses a repeatable-read snapshot across tables and
+validates table coverage/counts before restore. Metrics no longer use raw paths
+for unmatched routes. The old raw checkpoint input still works when the same
+independently pinned key signed both checkpoints; use the envelope for rotation.
 
-- `cd backend && npm test` — 72 tests: 60 pass, 12 PostgreSQL tests skipped without `DATABASE_URL`.
-- `cd backend && DATABASE_URL=… npm test` — 72 tests, all pass (PostgreSQL 19 embedded server, Node 20.20.2 sandbox).
-- New: `test/tokenizer.test.js` (3), `test/metrics.test.js` (1), `audit.test.js` retained-checkpoint test (5 total), `pg.test.js` backup/restore test (12 total).
-- Benchmark: `node backend/scripts/benchmark.mjs 50` — engineerContext 400 lines / 800-token budget, median 2.276 ms in the RC4 run; the same 789-token estimate counts as 722 tokens with cl100k_base (gpt-4) — the estimate over-counts by 67 tokens (~9%).
-- CI on the RC6 commit: backend (22, 24), postgres service, frontend, mcp, sdk, security, docker, sbom.
-
-## Not done in RC6
-
-- RFC 3161 timestamps (no TSA client), quality-aware truncation, Chromium/Firefox/WebKit E2E, WCAG 2.2 AA accessibility audit, signed build provenance, reproducible-build verification, OpenTelemetry SDK/traces, real-model quality and performance benchmarks.
-- Tokenization is exact only for OpenAI tiktoken encodings; local model tokenizers are not bundled, so other models still get the byte estimate (flagged `exact: false`).
-- The audit export is a page (default 1000 events); full-history verification needs `after=` paging and a retained checkpoint.
+Integrated local Node 24 run: 78 tests, 66 passed, 12 PostgreSQL tests skipped
+(no database URL). SDK 5/5 and MCP stdio smoke passed on the RC5-based local
+implementation; the integration preserved the successor's SDK/MCP unchanged.
+Local frontend compiled and the two build output trees matched. Browser download
+was blocked locally; three-browser qualification is a CI gate.

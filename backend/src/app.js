@@ -1,9 +1,11 @@
 import express from 'express';
+import { traceRequests } from './telemetry.js';
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
-import { engineerContext } from './services/context-engine.js';
+import { optimizeModelContext } from './services/model-context.js';
 import { countTokensForModelDetailed } from './services/tokenizer.js';
 import { createMetrics } from './metrics.js';
+import { engineerContext } from './services/context-engine.js';
 import { registerTrustRoutes } from './routes/trust.js';
 import { registerOllamaRoutes } from './routes/ollama.js';
 import { requireScope, validateKeyRequest, buildApiKeyRecord } from './auth.js';
@@ -12,10 +14,12 @@ import { asyncRoute, httpError } from './http-error.js';
 export function createContextodianApp({ store, auth, keyring, config = {} }) {
   const app = express();
   app.disable('x-powered-by');
+  app.use(traceRequests);
   const metrics = createMetrics();
   app.use(metrics.middleware());
   app.use(cors({ origin: config.frontendUrl || 'http://localhost:5173' }));
   app.use(express.json({ limit: '2mb' }));
+
   // RC6 ContextTrace: Prometheus text metrics for the authenticated caller.
   app.get('/metrics', auth.middleware(), requireScope('trust:read'), (_req, res) => {
     res.type('text/plain; version=0.0.4').send(metrics.render());
@@ -70,11 +74,16 @@ export function createContextodianApp({ store, auth, keyring, config = {} }) {
   }
 
   function engineerRun(tenantSources, body) {
-    const result = engineerContext({
+    let result;
+    try { result = (body.tokenizer_model === undefined ? engineerContext : optimizeModelContext)({
+      model: body.tokenizer_model,
       task: body.task,
       sources: body.sources ?? tenantSources,
       maxTokens: body.max_tokens ?? 500
-    });
+    }); } catch (error) {
+      if (body.tokenizer_model !== undefined) throw httpError(400, error.message);
+      throw error;
+    }
     return { id: randomUUID(), created_at: new Date().toISOString(), ...result };
   }
 
@@ -111,7 +120,6 @@ export function createContextodianApp({ store, auth, keyring, config = {} }) {
     res.json({ results });
   }));
 
-  // RC6: model-specific token counting (exact for known tiktoken encodings, estimate otherwise).
   app.post('/v1/tokens/count', requireScope('context:engineer'), asyncRoute(async (req, res) => {
     const { text, model } = req.body || {};
     if (typeof text !== 'string' || text.length > 500000)

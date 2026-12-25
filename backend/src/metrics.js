@@ -13,8 +13,7 @@ export function createMetrics() {
       const start = process.hrtime.bigint();
       res.on('finish', () => {
         const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        const route = (req.route?.path ? (req.baseUrl || '') + req.route.path : req.path)
-          .replace(/\/[0-9a-f-]{36}/g, '/:id');
+        const route = typeof req.route?.path === 'string' ? (req.baseUrl || '') + req.route.path : 'unmatched';
         inc(`http_requests_total{method="${label(req.method)}",route="${label(route)}",status="${res.statusCode}"}`);
         const key = `route="${label(route)}"`;
         const entry = durations.get(key) ?? { count: 0, sum: 0, max: 0 };

@@ -18,3 +18,7 @@ header input{width:230px}textarea{min-height:120px;resize:vertical}section>butto
 .error{color:#ff9a98;padding:12px;border:1px solid #703a42;border-radius:8px}
 @media(max-width:700px){.shell{grid-template-columns:1fr}aside{padding:18px}nav{flex-direction:row;flex-wrap:wrap;margin-top:8px}nav button{width:auto}main{padding:20px}header{flex-direction:column;align-items:stretch}header input{width:100%}}
 
+.skip-link{position:absolute;left:12px;top:12px;z-index:2;transform:translateY(-200%);background:#101e2d;color:#fff;padding:12px;border:2px solid #38d9bd;border-radius:6px}
+.skip-link:focus{transform:translateY(0)}
+:focus-visible{outline:3px solid #38d9bd;outline-offset:3px}
+.inline-option{display:flex;align-items:center;gap:10px}.inline-option input{width:24px;height:24px}

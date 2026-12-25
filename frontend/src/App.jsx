@@ -26,6 +26,8 @@ export default function App(){
   const [busy,setBusy]=useState(false);
   const [intentId,setIntentId]=useState('');
   const [model,setModel]=useState('llama3.2:1b');
+  const [bindModel,setBindModel]=useState(false);
+  const [boundPrompt,setBoundPrompt]=useState('');
   async function request(path,body,method){
     const res=await fetch('/'+path,{
       method:method||(body?'POST':'GET'),
@@ -52,24 +54,30 @@ export default function App(){
     const intent={agent_id:agent.id,task:value,source_ids:sources.slice(0,50).map(s=>s.id),
       max_tokens:budget,nonce:crypto.randomUUID(),
       expires_at:new Date(Date.now()+120000).toISOString()};
+    if(bindModel){
+      const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('contextodian/prompt/v1\n'+value));
+      intent.execution={model,prompt_hash:Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join(''),max_output_tokens:256};
+    }
     const signed=new TextEncoder().encode('contextodian/intent/v1\n'+canon(intent));
     const signature=asBase64url(await crypto.subtle.sign('Ed25519',pair.privateKey,signed));
     const admitted=await request('v2/intents',{intent,signature});
     const executed=await request('v2/context',{intent_id:admitted.id});
     setIntentId(admitted.id);
+    setBoundPrompt(bindModel?value:'');
     const verified=await request('v2/receipts/'+encodeURIComponent(admitted.id)+'/verify');
     return {admission:admitted,execution:executed,independent_recheck:verified};
   }
   return <div className="shell">
+    <a className="skip-link" href="#workspace-main">Skip to workspace</a>
     <aside>
       <div className="brand">◈ <strong>Contextodian</strong></div>
       <small>CONTEXT INFRASTRUCTURE FOR AI</small>
-      <nav>{tabs.map(t=><button key={t} className={tab===t?'active':''} onClick={()=>{
-        setTab(t);setOutput(null);setError('');setName('');setValue('');
+      <nav aria-label="Workspace">{tabs.map(t=><button key={t} aria-current={tab===t?'page':undefined} className={tab===t?'active':''} onClick={()=>{
+        setTab(t);setOutput(null);setError('');setName('');setValue(t==='Local AI'?boundPrompt:'');
       }}>{t}</button>)}</nav>
       <p className="sidebar-note">Evidence-first context infrastructure.<br/>100:10 is a target, not a guarantee.</p>
     </aside>
-    <main>
+    <main id="workspace-main" aria-busy={busy}>
       <header><span>WORKSPACE / {tab.toUpperCase()}</span>
         <input aria-label="Workspace API key" type="password" autoComplete="off"
           placeholder="Workspace API key" value={key} onChange={e=>setKey(e.target.value)}/>
@@ -79,17 +87,17 @@ export default function App(){
         'Intent → Sign → Admit → Execute → Observe → Verify → Evidence':
         'Retrieve. Engineer. Compress. Verify. Deliver.'}</p>
       {['Engineer','Proof Gate','Factory'].includes(tab)&&<section>
-        <label>{tab==='Factory'?'Tasks — one per line':'Task'}</label>
-        <textarea value={value} onChange={e=>setValue(e.target.value)}
+        <label htmlFor="task-input">{tab==='Factory'?'Tasks — one per line':'Task'}</label>
+        <textarea id="task-input" value={value} onChange={e=>setValue(e.target.value)}
           placeholder="Describe what your agents need to accomplish"/>
-        <label>Maximum estimated context tokens (1–4000 for Proof Gate)</label>
-        <input type="number" min="1" max={tab==='Proof Gate'?4000:32000}
+        <label htmlFor="budget-input">Maximum estimated context tokens (1–4000 for Proof Gate)</label>
+        <input id="budget-input" type="number" min="1" max={tab==='Proof Gate'?4000:32000}
           value={budget} onChange={e=>setBudget(Number(e.target.value))}/>
-        {tab==='Proof Gate'&&<p className="muted">
+        {tab==='Proof Gate'&&<><label className="inline-option"><input type="checkbox" checked={bindModel} onChange={e=>setBindModel(e.target.checked)}/> Bind task as local model prompt</label>{bindModel&&<><label htmlFor="bound-model">Model for signed execution</label><input id="bound-model" value={model} onChange={e=>setModel(e.target.value)}/></>}<p className="muted">
           Signs a short-lived intent using an ephemeral browser Ed25519 key, admits selected
           Vault sources, runs context engineering, then rechecks the receipt.
           The private key stays in this browser session. VERIFIED means integrity, not semantic accuracy.
-        </p>}
+        </p></>}
         <button disabled={busy||!value.trim()} onClick={()=>
           tab==='Proof Gate'?perform(proofRun):api(tab==='Engineer'?'v1/context':'v1/factory/run',
             tab==='Engineer'?{task:value,max_tokens:budget}:
@@ -98,9 +106,9 @@ export default function App(){
           tab==='Factory'?'Run factory':'Engineer context'}</button>
       </section>}
       {['Vault','Agents','Marketplace'].includes(tab)&&<section>
-        <label>Name</label><input value={name} onChange={e=>setName(e.target.value)}/>
-        <label>{tab==='Vault'?'Source text':tab==='Agents'?'Model identifier':'Existing context run ID'}</label>
-        <textarea value={value} onChange={e=>setValue(e.target.value)}/>
+        <label htmlFor="record-name">Name</label><input id="record-name" value={name} onChange={e=>setName(e.target.value)}/>
+        <label htmlFor="record-value">{tab==='Vault'?'Source text':tab==='Agents'?'Model identifier':'Existing context run ID'}</label>
+        <textarea id="record-value" value={value} onChange={e=>setValue(e.target.value)}/>
         <button disabled={busy||!name.trim()||!value.trim()} onClick={()=>api(group,{
           name,[tab==='Vault'?'text':tab==='Agents'?'model':'run_id']:value
         })}>Save {tab==='Vault'?'source':tab==='Agents'?'agent':'pack'}</button>
@@ -108,21 +116,22 @@ export default function App(){
       {tab==='Local AI'&&<section>
         <h2>Local Ollama inference</h2>
         <p className="muted">Requires a configured local Ollama server and ENABLE_OLLAMA=1. No cloud calls or simulated completions.</p>
-        <label>Verified intent ID</label>
-        <input value={intentId} onChange={e=>setIntentId(e.target.value)} placeholder="Run Proof Gate first"/>
-        <label>Installed Ollama model</label><input value={model} onChange={e=>setModel(e.target.value)}/>
-        <label>Question</label><textarea value={value} onChange={e=>setValue(e.target.value)}/>
+        <label htmlFor="intent-id">Verified intent ID</label>
+        <input id="intent-id" value={intentId} onChange={e=>setIntentId(e.target.value)} placeholder="Run Proof Gate first"/>
+        <label htmlFor="model-id">Installed Ollama model</label><input id="model-id" value={model} onChange={e=>setModel(e.target.value)}/>
+        <label htmlFor="question">Question</label><textarea id="question" value={value} onChange={e=>setValue(e.target.value)}/>
         <button disabled={busy||!intentId||!value.trim()} onClick={()=>api('v2/models/ollama/chat',
           {intent_id:intentId,model,prompt:value,max_output_tokens:256})}>Ask local model</button>
       </section>}
       {group&&<button disabled={busy} className="secondary" onClick={()=>api(group)}>Refresh {tab}</button>}
       {error&&<p role="alert" className="error">{error}</p>}
-      {output&&<section>
+      {output&&<section aria-label="Result">
+        <p role="status">Request completed.</p>
         {output.before&&<h2>{output.before.tokens} → {output.after.tokens} estimated tokens</h2>}
         {output.execution&&<h2>Lifecycle: {output.execution.state} — {output.independent_recheck?.verification?.ok?'Integrity verified':'Unverified'}</h2>}
         <button className="secondary" onClick={()=>navigator.clipboard.writeText(
           JSON.stringify(output.pack||output,null,2))}>Copy JSON</button>
-        <pre>{JSON.stringify(output,null,2)}</pre>
+        <pre tabIndex={0} aria-label="JSON output">{JSON.stringify(output,null,2)}</pre>
       </section>}
     </main>
   </div>;

@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { startTelemetry } from './telemetry.js';
 import { fileURLToPath } from 'node:url';
 import { createJsonStore } from './storage/json-store.js';
 import { createPgStore } from './storage/pg-store.js';
@@ -49,12 +50,13 @@ const config = {
   executionTimeoutMs: Number(process.env.CONTEXTODIAN_EXECUTION_TIMEOUT_MS || 60000),
   // Only for a provider documented to reject a request before running it (4xx = not executed).
   providerRejectsBeforeExecution: process.env.CONTEXTODIAN_PROVIDER_REJECTS_BEFORE_EXECUTION === '1',
-  version: '3.0.0-rc4'
+  version: '3.0.0-rc6'
 };
 const auth = createAuth({ workspaceKey: key, workspaceTenant, store,
   rateLimitPerMinute: Number(process.env.CONTEXTODIAN_RATE_LIMIT_PER_MIN || 120) });
 
+const telemetry = startTelemetry();
 const app = createContextodianApp({ store, auth, keyring, config });
 const server = app.listen(Number(process.env.PORT || 4000), '0.0.0.0');
 for (const signal of ['SIGTERM', 'SIGINT'])
-  process.on(signal, () => { server.close(); store.close().finally(() => process.exit(0)); });
+  process.on(signal, () => { server.close(); Promise.allSettled([store.close(), telemetry?.shutdown()]).finally(() => process.exit(0)); });
