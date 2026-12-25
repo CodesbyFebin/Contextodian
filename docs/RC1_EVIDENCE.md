@@ -1,6 +1,6 @@
 # RC1 evidence — production security and persistence
 
-Branch: `feat/ultimate-3.0-max-rc1` · Draft PR only, no merge, no release.
+Branch: `feat/ultimate-3.0-max-rc1` · Draft PR #5 only, no merge, no release.
 
 This document maps the 20 static findings from the MAX audit to what RC1 changed and to the test that demonstrates it. A finding is "fixed" only where a test would fail without the change. Nothing here is a claim of independent audit, penetration testing or a 100/100 score.
 
@@ -50,7 +50,7 @@ This document maps the 20 static findings from the MAX audit to what RC1 changed
 - `node --test packages/agent-sdk/test.mjs` — 3 pass.
 - `cd mcp-server && npm run smoke` — passed.
 - `cd frontend && npm run build` — built.
-- CI on the draft PR: backend (Node 22, 24), postgres service, frontend, mcp, sdk, security jobs.
+- CI on draft PR #5 (commit f2bb4e4), all jobs green: backend (Node 22), backend (Node 24), postgres (postgres:16 service — 35 tests, 35 pass, 0 skipped), frontend, mcp, sdk, security. Run 51851763122.
 
 ## Not done in RC1
 
