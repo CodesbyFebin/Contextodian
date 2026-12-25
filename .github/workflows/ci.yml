@@ -109,8 +109,12 @@ jobs:
           EOF
       - run: docker compose up -d --build
       - run: node scripts/compose-smoke.mjs setup /tmp/compose-state.json
+        env:
+          CONTEXTODIAN_API_KEY: compose-smoke-key-0123456789abcdef
       - run: docker compose restart api
       - run: node scripts/compose-smoke.mjs verify /tmp/compose-state.json
+        env:
+          CONTEXTODIAN_API_KEY: compose-smoke-key-0123456789abcdef
       - if: always()
         run: docker compose logs --no-color | tail -n 120
   sbom:
@@ -120,15 +124,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm ci --omit=dev
+      - run: npm ci
         working-directory: backend
       - run: npm sbom --sbom-format=cyclonedx > ../sbom-backend.cdx.json
         working-directory: backend
-      - run: npm ci --omit=dev
+      - run: npm ci
         working-directory: frontend
       - run: npm sbom --sbom-format=cyclonedx > ../sbom-frontend.cdx.json
         working-directory: frontend
-      - run: npm ci --omit=dev
+      - run: npm ci
         working-directory: mcp-server
       - run: npm sbom --sbom-format=cyclonedx > ../sbom-mcp-server.cdx.json
         working-directory: mcp-server
