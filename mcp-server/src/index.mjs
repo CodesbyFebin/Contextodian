@@ -41,7 +41,10 @@ function createServer(){
     inputSchema:z.object({intent:z.object({
       agent_id:z.string().uuid(),task:z.string().min(1),source_ids:z.array(z.string().uuid()).min(1).max(50),
       max_tokens:z.number().int().min(1).max(4000),nonce:z.string().min(16).max(128),
-      expires_at:z.string()}),signature:z.string().min(86).max(86)}),
+      expires_at:z.string(),
+      execution:z.object({model:z.string().min(1).max(100),
+        prompt_hash:z.string().regex(/^[0-9a-f]{64}$/),
+        max_output_tokens:z.number().int().min(1).max(1024)}).optional()}),signature:z.string().min(86).max(86)}),
     annotations:{readOnlyHint:false}},async({intent,signature},ctx)=>
     tool(()=>api('/v2/intents',{intent,signature},ctx.mcpReq.signal)));
   server.registerTool('contextodian_execute_admitted',{title:'Execute admitted context',
@@ -49,6 +52,12 @@ function createServer(){
     inputSchema:z.object({intent_id:z.string().uuid()}),
     annotations:{readOnlyHint:false}},async({intent_id},ctx)=>
     tool(()=>api('/v2/context',{intent_id},ctx.mcpReq.signal)));
+  server.registerTool('contextodian_execute_model',{title:'Execute bound model call',
+    description:'Run a local Ollama model on a verified intent. The model, prompt and output limit must match the signed execution binding of the intent; each intent executes at most once.',
+    inputSchema:z.object({intent_id:z.string().uuid(),model:z.string().min(1).max(100),
+      prompt:z.string().min(1).max(12000),max_output_tokens:z.number().int().min(1).max(1024)}),
+    annotations:{readOnlyHint:false}},async({intent_id,model,prompt,max_output_tokens},ctx)=>
+    tool(()=>api('/v2/models/ollama/chat',{intent_id,model,prompt,max_output_tokens},ctx.mcpReq.signal)));
   server.registerTool('contextodian_verify_receipt',{title:'Verify context receipt',
     description:'Recheck signed-intent authorization, context digest, Merkle root, source stability and deterministic engine replay.',
     inputSchema:z.object({intent_id:z.string().uuid()}),

@@ -2,7 +2,7 @@
 
 Branch: `feat/ultimate-3.0-max-rc1` · Draft PR #5 only, no merge, no release.
 
-This document maps the 20 static findings from the MAX audit to what RC1 changed and to the test that demonstrates it. A finding is "fixed" only where a test would fail without the change. Nothing here is a claim of independent audit, penetration testing or a 100/100 score.
+This document maps the 20 static findings from the MAX audit to what RC1 changed and to the test that demonstrates it. RC2 (see docs/RC2_EVIDENCE.md) adds row-level security, key lifecycle, bound model execution, JSON→PostgreSQL migration and multi-process tests on top of this. A finding is "fixed" only where a test would fail without the change. Nothing here is a claim of independent audit, penetration testing or a 100/100 score.
 
 ## Finding status
 

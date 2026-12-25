@@ -34,13 +34,13 @@ test('a server-signed receipt verifies offline against pinned keys', async () =>
     const record = await app.store.transaction(tx => tx.getIntent('default', admitted.data.id));
     const exportDoc = { protocol: 'contextodian/proof-export/v1',
       signer_public_key: publicKey.export({ format: 'jwk' }),
-      server_public_key: app.serverSigner.publicKeyJwk, server_key_id: app.serverSigner.keyId, record };
+      server_public_key: app.keyring.activeSigner().publicKeyJwk, server_key_id: app.keyring.activeKeyId(), record };
     const dir = mkdtempSync(join(tmpdir(), 'contextodian-export-'));
     const file = join(dir, 'export.json');
     writeFileSync(file, JSON.stringify(exportDoc));
 
     const agentPin = hash('signer-key', exportDoc.signer_public_key);
-    const serverPin = app.serverSigner.keyId;
+    const serverPin = app.keyring.activeKeyId();
     const ok = await runVerifier([file, agentPin, serverPin]);
     assert.equal(ok.code, 0, ok.stderr);
     const parsed = JSON.parse(ok.stdout);

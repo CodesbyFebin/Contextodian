@@ -57,6 +57,40 @@ export function verifyAttestation(record, serverPublicJwk) {
       Buffer.from(attestation.signature, 'base64url'));
   } catch { return false; }
 }
+// RC2: model executions are bound to the signed intent. The prompt is committed to
+// by hash; the execution attestation covers model, prompt hash, output limit and output digest.
+export const promptHash = prompt => createHash('sha256').update('contextodian/prompt/v1\n' + prompt).digest('hex');
+export const outputDigest = answer => createHash('sha256').update('contextodian/output/v1\n' + answer).digest('hex');
+export function checkExecutionBinding(intent, request) {
+  const bound = intent?.execution;
+  if (!bound) return 'Intent is not bound to a model execution';
+  if (!request || typeof request !== 'object') return 'Execution parameters required';
+  if (request.model !== bound.model) return 'Model does not match the signed execution intent';
+  if (typeof request.prompt !== 'string' || promptHash(request.prompt) !== bound.prompt_hash)
+    return 'Prompt does not match the signed execution intent';
+  if (request.max_output_tokens !== bound.max_output_tokens)
+    return 'max_output_tokens does not match the signed execution intent';
+  return null;
+}
+export function verifyExecutionAttestation(record, serverPublicJwk) {
+  try {
+    const attestation = record?.execution_result?.attestation;
+    if (!attestation || attestation.protocol !== 'contextodian/execution/v1' || attestation.alg !== 'Ed25519')
+      return false;
+    if (!serverPublicJwk || attestation.key_id !== hash('signer-key', serverPublicJwk)) return false;
+    const payload = attestation.payload;
+    const result = record.execution_result;
+    if (!payload || payload.protocol !== 'contextodian/execution/v1') return false;
+    if (payload.intent_id !== record.id || payload.model !== result.model ||
+        payload.prompt_hash !== result.prompt_hash || payload.max_output_tokens !== result.max_output_tokens ||
+        payload.output_digest !== result.output_digest || payload.tenant_id !== (record.tenant_id ?? null))
+      return false;
+    if (typeof attestation.signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(attestation.signature)) return false;
+    return verifySignature(null, Buffer.from('contextodian/execution/v1\n' + canonical(payload)),
+      createPublicKey({ key: serverPublicJwk, format: 'jwk' }),
+      Buffer.from(attestation.signature, 'base64url'));
+  } catch { return false; }
+}
 const edges = { DESIRED:['SIGNED','DENIED'], SIGNED:['ADMITTED','DENIED'],
   ADMITTED:['EXECUTING','DENIED'], EXECUTING:['OBSERVED','UNVERIFIED'],
   OBSERVED:['VERIFIED','UNVERIFIED'], VERIFIED:[], UNVERIFIED:[], DENIED:[] };
@@ -98,8 +132,19 @@ export function createTrustEngine(db, options = {}) {
   function admit({intent,signature} = {}) {
     if (!intent || Array.isArray(intent) || typeof intent !== 'object') fail('Signed intent required');
     const {agent_id,task,source_ids,max_tokens,nonce,expires_at} = intent;
-    if (Object.keys(intent).sort().join(',') !== 'agent_id,expires_at,max_tokens,nonce,source_ids,task')
+    const fields = Object.keys(intent).sort().join(',');
+    if (fields !== 'agent_id,expires_at,max_tokens,nonce,source_ids,task' &&
+        fields !== 'agent_id,execution,expires_at,max_tokens,nonce,source_ids,task')
       fail('Unexpected or missing intent fields');
+    if (intent.execution !== undefined) {
+      const bound = intent.execution;
+      if (!bound || Array.isArray(bound) || typeof bound !== 'object' ||
+          Object.keys(bound).sort().join(',') !== 'max_output_tokens,model,prompt_hash' ||
+          typeof bound.model !== 'string' || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(bound.model) ||
+          typeof bound.prompt_hash !== 'string' || !/^[0-9a-f]{64}$/.test(bound.prompt_hash) ||
+          !Number.isInteger(bound.max_output_tokens) || bound.max_output_tokens < 1 || bound.max_output_tokens > 1024)
+        fail('Invalid signed execution binding');
+    }
     if (typeof agent_id !== 'string' || typeof task !== 'string' || !task.trim() || task.length > 10000 ||
         !Array.isArray(source_ids) || !source_ids.length || source_ids.length > 50 ||
         source_ids.some(x => typeof x !== 'string') || new Set(source_ids).size !== source_ids.length ||
@@ -146,8 +191,20 @@ export function createTrustEngine(db, options = {}) {
     };
     // RC1: a receipt stays verifiable after its sources are deleted or edited. Current
     // source state is reported as an observation, never as part of the receipt's validity.
-    if (record.attestation || options.requireAttestation)
-      checks.server_attestation = verifyAttestation(record, serverPublicKey);
+    if (record.attestation || options.requireAttestation) {
+      // RC2: historical receipts are verified with the key that signed them, looked up
+      // by key_id in the server key registry (retired keys still verify; revoked do not).
+      const key = options.serverKeyResolver
+        ? options.serverKeyResolver(record.attestation?.key_id ?? null)
+        : serverPublicKey;
+      checks.server_attestation = verifyAttestation(record, key);
+    }
+    if (record.execution_result) {
+      const execKey = options.serverKeyResolver
+        ? options.serverKeyResolver(record.execution_result.attestation?.key_id ?? null)
+        : serverPublicKey;
+      checks.execution_attestation = verifyExecutionAttestation(record, execKey);
+    }
     return {ok:Object.values(checks).every(Boolean),checks,
       signed_receipt:!!record.attestation,
       observations:{current_sources_match:record.snapshots.every(s => {
@@ -194,7 +251,8 @@ export function createTrustEngine(db, options = {}) {
     const record=db.intents.find(x => x.id === id);
     if(!record) fail('Unknown intent',404);
     return {intent_id:record.id,state:record.state,verification:verifyRecord(record),
-      proof:record.proof||null,attestation:record.attestation ?? null,events:record.events};
+      proof:record.proof||null,attestation:record.attestation ?? null,
+      execution:record.execution_result ?? null,events:record.events};
   }
   return {registerAgent,admit,execute,verify,
     listAgents:()=>db.trust_agents.map(({id,name,public_key,created_at})=>({id,name,public_key,created_at})),

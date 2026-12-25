@@ -73,6 +73,47 @@ The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, register
 
 See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Since RC1, executed receipts are **signed by the server Ed25519 key** and can be verified offline against its pinned fingerprint; VERIFIED still does **not** prove factual correctness.
 
+## Ultimate MAX RC2 — database-enforced isolation, key lifecycle, bound model execution
+
+RC2 builds on RC1 (same draft PR). Every item below is covered by tests in `backend/test/`.
+
+### Database-enforced tenant isolation (PostgreSQL RLS)
+
+- `migrations/002_row_level_security.sql` enables and forces row-level security on `contextodian_records`, `contextodian_intents` and `contextodian_api_keys`.
+- Policies compare `tenant_id` with the transaction-local setting `contextodian.tenant_id`, which `pg-store.js` sets with `set_config(..., true)` before every statement. An unset setting matches no row.
+- RLS does not apply to superusers or roles with `BYPASSRLS`. Connect the API as a role created `NOSUPERUSER NOBYPASSRLS` (SQL in the migration header and below); run migrations as the owner.
+  ```sql
+  CREATE ROLE contextodian_app LOGIN PASSWORD '...' NOSUPERUSER NOBYPASSRLS;
+  GRANT USAGE ON SCHEMA public TO contextodian_app;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON contextodian_records, contextodian_intents, contextodian_api_keys TO contextodian_app;
+  ```
+- Tested with a real restricted role: a raw `SELECT` with no tenant setting returns zero rows, and a cross-tenant insert is refused by the policy.
+
+### Lossless JSON → PostgreSQL migration
+
+- `node backend/scripts/migrate-json-to-pg.mjs --state data/state.json --database-url postgres://... [--dry-run]`.
+- The source file is only read; everything is inserted in one transaction, so a failure leaves the database unchanged and the JSON store keeps working. Re-running skips records that already exist. Counts are printed as JSON.
+- Covers sources, agents, marketplace, runs, trust agents, intents (with receipts) and API keys.
+
+### Server signing-key lifecycle
+
+- Keys live in `DATA_DIR/server-keys/<key_id>.json`; an RC1 `server-signing-key.json` is imported and keeps its fingerprint.
+- Initialisation is exclusive and atomic (temp file + `link(2)`), so concurrent processes agree on one key; rotation and revocation take an exclusive lock.
+- `POST /v2/server-keys/rotate` (scope `keys:manage`) makes a new active key and marks the old one `retired`; `POST /v2/server-keys/:keyId/revoke` revokes a key. `GET /v2/server-key` lists the registry.
+- Receipts are verified with the key that signed them (looked up by `attestation.key_id`), so rotated keys keep historical receipts verifiable and revoked keys verify nothing. The export carries the public key of the key that signed that receipt.
+
+### Model execution bound to the signed intent
+
+- An intent may carry an optional signed `execution` object: `{ model, prompt_hash, max_output_tokens }`. `prompt_hash` is `sha256("contextodian/prompt/v1\n" + prompt)`.
+- `POST /v2/models/ollama/chat` refuses (403) any intent without a binding or any request whose model, prompt or output limit differs from the signed values. The binding is covered by the intent signature.
+- Each verified intent can be executed on a model once: the claim is taken in a transaction, the output digest is recorded on the receipt, and the server attaches an Ed25519 `execution` attestation. A failed model call releases the claim. The receipt verification reports `checks.execution_attestation`.
+- SDK: `executionBinding({model, prompt, max_output_tokens})`, `admitSigned({..., execution})`, `executeModel(...)`.
+
+### Concurrency and supply chain
+
+- Multi-process test: two `src/server.js` processes on one PostgreSQL database receive the same signed intent simultaneously — one admission, one execution.
+- Frontend upgraded to Vite 8 (resolves the esbuild dev-server advisory); `npm audit --audit-level=high` is clean in all three workspaces.
+
 ## Ultimate MAX RC1 — production hardening
 
 RC1 adds the storage, authorization and evidence layer the trust protocol was missing. Everything below is covered by tests in `backend/test/`.

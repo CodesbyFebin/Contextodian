@@ -4,10 +4,15 @@ import { asyncRoute, httpError } from '../http-error.js';
 
 // RC1: trust state is read and written through the store. An intent, its replay claim
 // and its state transitions only become visible after the enclosing transaction commits.
-export function registerTrustRoutes(app, { store, serverSigner, config }) {
+// RC2: receipts are verified with the key that signed them (keyring lookup by key_id),
+// so rotation keeps historical receipts verifiable and revocation stops them verifying.
+export function registerTrustRoutes(app, { store, keyring, config }) {
   const maxTokens = config.maxTokens ?? 4000;
-  const trustOptions = tenant => ({ maxTokens, tenantId: tenant, serverSigner,
-    serverPublicKey: serverSigner?.publicKeyJwk ?? null });
+  const trustOptions = tenant => ({
+    maxTokens, tenantId: tenant,
+    serverSigner: keyring.activeSigner(),
+    serverKeyResolver: keyId => keyring.publicKeyFor(keyId)
+  });
 
   async function tenantView(tx, tenant, record) {
     return {
@@ -78,7 +83,8 @@ export function registerTrustRoutes(app, { store, serverSigner, config }) {
   app.get('/v2/receipts', requireScope('trust:read'), asyncRoute(async (req, res) => {
     const intents = await store.transaction(tx => tx.listIntents(req.principal.tenant));
     res.json(intents.filter(x => x.proof)
-      .map(({ id, proof, attestation }) => ({ id, proof, signed: !!attestation })));
+      .map(({ id, proof, attestation, execution_result }) => ({ id, proof, signed: !!attestation,
+        execution: execution_result ? { model: execution_result.model, completed_at: execution_result.completed_at } : null })));
   }));
 
   app.get('/v2/receipts/:id/verify', requireScope('trust:read'), asyncRoute(async (req, res) => {
@@ -103,17 +109,33 @@ export function registerTrustRoutes(app, { store, serverSigner, config }) {
       if (!agent) throw httpError(404, 'Unknown signer');
       return { record, agent };
     });
+    // The export carries the public key of the key that signed this receipt, so an
+    // offline verifier can check it even after the server has rotated its active key.
+    const receiptKeyId = record.attestation?.key_id ?? null;
     res.json({
       protocol: 'contextodian/proof-export/v1',
       signer_public_key: agent.public_key,
-      server_public_key: serverSigner?.publicKeyJwk ?? null,
-      server_key_id: serverSigner?.keyId ?? null,
+      server_public_key: receiptKeyId ? keyring.publicKeyFor(receiptKeyId) : keyring.activeSigner().publicKeyJwk,
+      server_key_id: receiptKeyId ?? keyring.activeKeyId(),
       record
     });
   }));
 
+  // RC2 key lifecycle: one active signing key; rotated keys stay in the registry for
+  // historical verification; revoked keys verify nothing.
   app.get('/v2/server-key', requireScope('trust:read'), asyncRoute(async (_req, res) => {
-    res.json({ algorithm: 'Ed25519', key_id: serverSigner?.keyId ?? null,
-      public_key: serverSigner?.publicKeyJwk ?? null, signed_receipts: !!serverSigner });
+    const active = keyring.activeSigner();
+    res.json({ algorithm: 'Ed25519', key_id: active.keyId, public_key: active.publicKeyJwk,
+      signed_receipts: true, keys: keyring.list() });
+  }));
+
+  app.post('/v2/server-keys/rotate', requireScope('keys:manage'), asyncRoute(async (_req, res) => {
+    const rotated = keyring.rotate();
+    res.json({ ...rotated, active_key_id: rotated.key_id });
+  }));
+
+  app.post('/v2/server-keys/:keyId/revoke', requireScope('keys:manage'), asyncRoute(async (req, res) => {
+    if (!/^[0-9a-f]{64}$/.test(req.params.keyId)) throw httpError(400, 'Valid key id required');
+    res.json(keyring.revoke(req.params.keyId));
   }));
 }

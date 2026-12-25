@@ -1,23 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { spawn, execFile } from 'node:child_process';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { createPgStore } from '../src/storage/pg-store.js';
+import { createJsonStore } from '../src/storage/json-store.js';
+import { migrateJsonState, validateJsonState } from '../src/storage/migrate-json.js';
 import { startApp, signedIntent } from './support/fixture.mjs';
 
 // Real PostgreSQL tests. They run when DATABASE_URL (or CONTEXTODIAN_TEST_DATABASE_URL)
 // points at a disposable database; otherwise the suite reports them as skipped.
 const connectionString = process.env.CONTEXTODIAN_TEST_DATABASE_URL || process.env.DATABASE_URL;
 const skip = connectionString ? false : 'DATABASE_URL not set; PostgreSQL tests skipped';
-const migration = readFileSync(new URL('../src/storage/migrations/001_init.sql', import.meta.url), 'utf8');
+const backendRoot = fileURLToPath(new URL('..', import.meta.url));
 
 async function reset() {
+  const store = await createPgStore({ connectionString }); // applies migrations
+  await store.close();
   const pool = new pg.Pool({ connectionString });
   try {
-    await pool.query(migration);
     await pool.query('TRUNCATE contextodian_records, contextodian_intents, contextodian_api_keys');
   } finally { await pool.end(); }
 }
@@ -43,6 +49,53 @@ test('postgres: tenant-scoped records, unique keys and transactional rollback', 
     }), /boom/);
     assert.equal(await store.transaction(tx => tx.get('acme', 'sources', 'rolled-back')), null);
   } finally { await store.close(); }
+});
+
+test('postgres: row-level security enforces tenant isolation for a non-superuser role', { skip }, async () => {
+  await reset();
+  const admin = new pg.Pool({ connectionString });
+  let restrictedUrl;
+  try {
+    await admin.query(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextodian_rls_test') THEN
+        CREATE ROLE contextodian_rls_test LOGIN PASSWORD 'rls_test_pw' NOSUPERUSER NOBYPASSRLS;
+      END IF; END $$;`);
+    await admin.query('GRANT USAGE ON SCHEMA public TO contextodian_rls_test');
+    await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON
+      contextodian_records, contextodian_intents, contextodian_api_keys TO contextodian_rls_test`);
+    const url = new URL(connectionString);
+    url.username = 'contextodian_rls_test';
+    url.password = 'rls_test_pw';
+    restrictedUrl = url.toString();
+  } finally { await admin.end(); }
+
+  const owner = await createPgStore({ connectionString });
+  await owner.transaction(async tx => {
+    await tx.insert('acme', 'sources', { id: 'a1', name: 'acme', text: 'Acme text' });
+    await tx.insert('globex', 'sources', { id: 'g1', name: 'globex', text: 'Globex text' });
+  });
+  await owner.close();
+
+  const restricted = await createPgStore({ connectionString: restrictedUrl, migrate: false });
+  try {
+    // Through the store both tenants see only their own rows.
+    assert.deepEqual((await restricted.transaction(tx => tx.list('acme', 'sources'))).map(x => x.id), ['a1']);
+    assert.deepEqual((await restricted.transaction(tx => tx.list('globex', 'sources'))).map(x => x.id), ['g1']);
+
+    // Raw SQL as the application role: the database itself refuses to show rows without a tenant setting.
+    const raw = new pg.Client({ connectionString: restrictedUrl });
+    await raw.connect();
+    try {
+      assert.equal((await raw.query('SELECT count(*)::int AS n FROM contextodian_records')).rows[0].n, 0);
+      await raw.query('BEGIN');
+      await raw.query("SELECT set_config('contextodian.tenant_id', 'acme', true)");
+      assert.equal((await raw.query('SELECT count(*)::int AS n FROM contextodian_records')).rows[0].n, 1);
+      await assert.rejects(raw.query(
+        `INSERT INTO contextodian_records (tenant_id, collection, id, doc)
+         VALUES ('globex', 'sources', 'forged', '{}')`), /row-level security/);
+      await raw.query('ROLLBACK');
+    } finally { await raw.end(); }
+  } finally { await restricted.close(); }
 });
 
 test('postgres: the nonce unique index makes replay protection durable', { skip }, async () => {
@@ -97,6 +150,142 @@ test('postgres: concurrent HTTP admission and execution stay one-time', { skip }
   } finally { await app.close(); await store.close(); }
 });
 
+test('postgres: two server processes share one nonce claim and one execution', { skip }, async () => {
+  await reset();
+  const dataDir = mkdtempSync(join(tmpdir(), 'contextodian-mp-'));
+  const key = 'multiprocess-test-' + randomUUID();
+  const freePort = () => new Promise((resolve, reject) => {
+    const socket = createServer();
+    socket.on('error', reject);
+    socket.listen(0, '127.0.0.1', () => { const p = socket.address().port; socket.close(() => resolve(p)); });
+  });
+  const ports = [await freePort(), await freePort()];
+  const children = ports.map(port => spawn(process.execPath, ['src/server.js'], {
+    cwd: backendRoot, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, DATABASE_URL: connectionString, DATA_DIR: dataDir, PORT: String(port),
+      CONTEXTODIAN_API_KEY: key, CONTEXTODIAN_RATE_LIMIT_PER_MIN: '1000' }
+  }));
+  let stderr = '';
+  children.forEach(child => child.stderr.on('data', chunk => { stderr += chunk.toString().slice(0, 500); }));
+  const hosts = ports.map(port => 'http://127.0.0.1:' + port);
+  const request = async (host, path, body) => {
+    const response = await fetch(host + path, { method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + key },
+      body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    for (const host of hosts) {
+      let healthy = false;
+      for (let i = 0; i < 100; i++) {
+        try { if ((await fetch(host + '/health')).ok) { healthy = true; break; } } catch {}
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.equal(healthy, true, 'server process did not start: ' + stderr);
+    }
+    const source = await request(hosts[0], '/v1/sources',
+      { name: 'doc', text: Array(80).fill('Retry with backoff.').join('\n') });
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const agent = await request(hosts[1], '/v2/agents',
+      { name: 'multi-process', public_key: publicKey.export({ format: 'jwk' }) });
+    const body = signedIntent({ agentId: agent.data.id, sourceIds: [source.data.id], privateKey });
+
+    // The same signed intent arrives at both processes at the same time.
+    const admitted = await Promise.all([request(hosts[0], '/v2/intents', body), request(hosts[1], '/v2/intents', body)]);
+    assert.deepEqual(admitted.map(r => r.status).sort(), [200, 409]);
+    const intentId = admitted.find(r => r.status === 200).data.id;
+
+    // The same admitted intent is executed on both processes at the same time.
+    const executed = await Promise.all([request(hosts[0], '/v2/context', { intent_id: intentId }),
+      request(hosts[1], '/v2/context', { intent_id: intentId })]);
+    assert.deepEqual(executed.map(r => r.status).sort(), [200, 409]);
+    const verified = await request(hosts[1], '/v2/receipts/' + intentId + '/verify');
+    assert.equal(verified.data.verification.ok, true);
+    assert.equal(verified.data.verification.signed_receipt, true);
+  } finally {
+    for (const child of children) child.kill('SIGTERM');
+  }
+});
+
+test('postgres: JSON state migrates losslessly, is idempotent and rolls back on failure', { skip }, async () => {
+  await reset();
+  const dir = mkdtempSync(join(tmpdir(), 'contextodian-migrate-'));
+  const jsonStore = createJsonStore({ dataDir: dir, defaultTenant: 'default' });
+  const jsonApp = await startApp({ store: jsonStore, dataDir: dir });
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  try {
+    const source = await jsonApp.request('/v1/sources',
+      { body: { name: 'doc', text: Array(80).fill('Retry with backoff.').join('\n') } });
+    const run = await jsonApp.request('/v1/context', { body: { task: 'Retry with backoff' } });
+    await jsonApp.request('/v1/marketplace', { body: { name: 'pack', run_id: run.data.id } });
+    const agent = await jsonApp.request('/v2/agents',
+      { body: { name: 'migrate', public_key: publicKey.export({ format: 'jwk' }) } });
+    const admitted = await jsonApp.request('/v2/intents',
+      { body: signedIntent({ agentId: agent.data.id, sourceIds: [source.data.id], privateKey }) });
+    await jsonApp.request('/v2/context', { body: { intent_id: admitted.data.id } });
+    await jsonApp.request('/v1/api-keys', { body: { tenant: 'acme', subject: 'bot', scopes: ['sources:read'] } });
+  } finally { await jsonApp.close(); }
+
+  const state = validateJsonState(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')));
+  const store = await createPgStore({ connectionString });
+  try {
+    const dry = await migrateJsonState({ state, store, dryRun: true });
+    assert.equal(dry.dryRun, true);
+    assert.equal((await store.transaction(tx => tx.list('default', 'sources'))).length, 0);
+
+    const result = await migrateJsonState({ state, store });
+    assert.deepEqual(result.counts.sources, { inserted: 1, skipped: 0 });
+    assert.deepEqual(result.counts.intents, { inserted: 1, skipped: 0 });
+    assert.deepEqual(result.counts.api_keys, { inserted: 1, skipped: 0 });
+
+    // Lossless: every migrated document equals its JSON source.
+    assert.deepEqual(await store.transaction(tx => tx.list('default', 'sources')), state.sources);
+    assert.deepEqual(await store.transaction(tx => tx.list('default', 'runs')), state.runs);
+    assert.deepEqual(await store.transaction(tx => tx.list('default', 'marketplace')), state.marketplace);
+    assert.deepEqual(await store.transaction(tx => tx.listAgents('default')), state.trust_agents);
+    assert.deepEqual(await store.transaction(tx => tx.listIntents('default')), state.intents);
+    const keys = await store.transaction(tx => tx.listApiKeys('acme'));
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0].key_hash, state.api_keys[0].key_hash);
+
+    // Idempotent: a second run inserts nothing.
+    const again = await migrateJsonState({ state, store });
+    assert.deepEqual(again.counts.sources, { inserted: 0, skipped: 1 });
+    assert.deepEqual(again.counts.intents, { inserted: 0, skipped: 1 });
+
+    // The CLI reports the same counts.
+    const cli = await new Promise(resolve => execFile(process.execPath,
+      ['scripts/migrate-json-to-pg.mjs', '--state', join(dir, 'state.json'), '--database-url', connectionString],
+      { cwd: backendRoot }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(cli.code, 0, cli.stderr);
+    assert.equal(JSON.parse(cli.stdout).source_modified, false);
+  } finally { await store.close(); }
+
+  // Rollback: a failure part-way through leaves the database empty.
+  await reset();
+  const store2 = await createPgStore({ connectionString });
+  try {
+    let calls = 0;
+    const flaky = {
+      kind: 'postgres',
+      transaction: work => store2.transaction(tx => {
+        const wrapped = { ...tx, insert: async (...args) => {
+          calls += 1;
+          if (calls === 2) throw Error('simulated migration failure');
+          return tx.insert(...args);
+        } };
+        return work(wrapped);
+      }),
+      close: async () => {}
+    };
+    await assert.rejects(migrateJsonState({ state, store: flaky }), /simulated migration failure/);
+    assert.equal((await store2.transaction(tx => tx.list('default', 'sources'))).length, 0);
+    assert.equal((await store2.transaction(tx => tx.listIntents('default'))).length, 0);
+    // The source file is untouched by the failed run.
+    assert.equal(validateJsonState(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))).sources.length, 1);
+  } finally { await store2.close(); }
+});
+
 test('postgres: tenant API keys are isolated and the intent survives a server restart', { skip }, async () => {
   await reset();
   const dataDir = mkdtempSync(join(tmpdir(), 'contextodian-pg-'));
@@ -122,8 +311,7 @@ test('postgres: tenant API keys are isolated and the intent survives a server re
     assert.equal(executed.status, 200);
   } finally { await app.close(); await store.close(); }
 
-  // A fresh store and app instance (same database) still verify the receipt.
-  // The signing key lives in dataDir, so the restarted process signs and verifies with the same identity.
+  // A fresh store and app instance (same database, same key directory) still verifies the receipt.
   const store2 = await createPgStore({ connectionString });
   const app2 = await startApp({ store: store2, dataDir });
   try {

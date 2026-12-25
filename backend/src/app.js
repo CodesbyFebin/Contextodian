@@ -7,16 +7,16 @@ import { registerOllamaRoutes } from './routes/ollama.js';
 import { requireScope, validateKeyRequest, buildApiKeyRecord } from './auth.js';
 import { asyncRoute, httpError } from './http-error.js';
 
-export function createContextodianApp({ store, auth, serverSigner, config = {} }) {
+export function createContextodianApp({ store, auth, keyring, config = {} }) {
   const app = express();
   app.disable('x-powered-by');
   app.use(cors({ origin: config.frontendUrl || 'http://localhost:5173' }));
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/health', (_req, res) => res.json({
-    status: 'ok', version: config.version || '3.0.0-rc1',
+    status: 'ok', version: config.version || '3.0.0-rc2',
     trust_protocol: 'v2-signed-receipts', storage: store.kind,
-    signed_receipts: !!serverSigner
+    signed_receipts: true, active_server_key: keyring.activeKeyId()
   }));
 
   // Every /v1 and /v2 route requires a resolved principal: either the workspace key
@@ -144,8 +144,8 @@ export function createContextodianApp({ store, auth, serverSigner, config = {} }
     res.json({ ok: true });
   }));
 
-  registerTrustRoutes(app, { store, serverSigner, config });
-  registerOllamaRoutes(app, { store, serverSigner, config });
+  registerTrustRoutes(app, { store, keyring, config });
+  registerOllamaRoutes(app, { store, keyring, config });
 
   // Internal errors never echo their message or stack to a client.
   app.use((error, _req, res, _next) => {

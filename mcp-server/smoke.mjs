@@ -8,7 +8,8 @@ try {
   const {tools}=await client.listTools();
   assert.deepEqual(tools.map(x=>x.name).sort(),[
     'contextodian_admit_signed_intent','contextodian_engineer_unverified',
-    'contextodian_execute_admitted','contextodian_list_sources','contextodian_verify_receipt'
+    'contextodian_execute_admitted','contextodian_execute_model','contextodian_list_sources',
+    'contextodian_verify_receipt'
   ]);
   const invalid=await client.callTool({name:'contextodian_verify_receipt',
     arguments:{intent_id:'not-a-uuid'}});

@@ -43,6 +43,30 @@ The proof core is `{ intent_hash, pack_hash, merkle_root, source_hashes }`, so c
 
 The signing key is created in `DATA_DIR/server-signing-key.json` (mode 0600) on first start, or supplied as `CONTEXTODIAN_SERVER_SIGNING_KEY_JWK`. Losing or rotating that file changes the key id, so previously pinned receipts no longer verify as server-signed. Key rotation is not implemented yet.
 
+## Bound model execution (RC2)
+
+An intent may include one more signed field:
+
+    "execution": { "model": "llama3.2:1b", "prompt_hash": "<64 hex>", "max_output_tokens": 64 }
+
+`prompt_hash = sha256("contextodian/prompt/v1\n" + prompt)`. The field is inside the signed intent, so changing model, prompt or output limit breaks the intent signature. `POST /v2/models/ollama/chat` accepts a request only when all three match the binding, the intent is VERIFIED and its receipt still verifies, and no execution has been claimed for that intent. The claim and the recorded result are written to the intent row in separate transactions; a failed upstream call releases the claim.
+
+The recorded result is `record.execution_result = { model, prompt_hash, max_output_tokens, output_digest, done, completed_at, attestation }` where `output_digest = sha256("contextodian/output/v1\n" + answer)` and the attestation is an Ed25519 signature over a canonical payload binding `key_id`, `intent_id`, `tenant_id`, model, prompt hash, output limit, output digest and the receipt key id. Receipt verification adds `checks.execution_attestation`. An execution attestation proves which model was asked, with which prompt, and what output was recorded; it does not prove the output is correct.
+
+## Signing-key lifecycle (RC2)
+
+Keys are kept in `DATA_DIR/server-keys/<key_id>.json` with a status of `active`, `retired` or `revoked`. One key is active at a time. `POST /v2/server-keys/rotate` creates a new active key and retires the previous one; `POST /v2/server-keys/:keyId/revoke` revokes a key (the only active key cannot be revoked). Receipts are verified with the key named by `attestation.key_id`, so:
+
+- a retired key still verifies the receipts it signed (historical verification);
+- a revoked key verifies nothing;
+- new receipts are signed by the active key.
+
+A key file is created by writing a temp file and calling `link(2)`, which fails if the name already exists, so concurrent processes cannot create two keys; rotation and revocation hold an exclusive lock file. Keys are files on disk: every process that must verify receipts needs the same `DATA_DIR` (or a shared volume).
+
+## Database-enforced tenant isolation (RC2)
+
+`migrations/002_row_level_security.sql` turns on (and forces) row-level security on the three tenant tables. Policies require `tenant_id = current_setting('contextodian.tenant_id', true)`; pg-store sets that setting transaction-locally before every statement. The api-key lookup policy allows selecting exactly the row whose hash is presented (`contextodian.api_key_hash`). Superusers and `BYPASSRLS` roles bypass RLS, so the application must connect as a `NOSUPERUSER NOBYPASSRLS` role.
+
 ## Durable replay protection (RC1)
 
 On PostgreSQL the nonce is claimed by a `UNIQUE (tenant_id, agent_id, nonce)` index on `contextodian_intents`, inserted in the same transaction that stores the intent. A second admission with the same nonce fails the transaction with 409 and leaves no record. Intent execution locks the row with `SELECT ... FOR UPDATE`, so one intent executes once even under concurrent requests. The JSON store enforces the same rules inside one serialized transaction, for a single process only.
@@ -57,8 +81,10 @@ The engine estimates tokens from UTF-8 bytes divided by four. This is not an exa
 
 Set ENABLE_OLLAMA=1 and OLLAMA_URL to an approved loopback or Docker-internal host (localhost, 127.0.0.1, ::1, ollama). POST /v2/models/ollama/chat with a verified intent_id, model, prompt, max_output_tokens. Only already-verified context can be sent to a local model. Ollama must be installed and running separately.
 
-## Production blockers after RC1
+## Production blockers after RC2
 
 Done in RC1: scoped per-tenant API keys, PostgreSQL transactional persistence with tenant-scoped queries, server-signed receipts, offline verification, durable replay protection, per-key rate limiting, sanitized error responses, Ollama redirect refusal.
 
-Still open: externally anchored timestamps, signing-key rotation and revocation, per-source ACLs, audit-grade DLP/redaction, TLS termination, real tokenizer evaluation, model-specific context routing, cross-node cache, and an externally audited policy engine.
+Done in RC2: row-level security, JSON-to-PostgreSQL migration with rollback, signing-key rotation/revocation with historical verification, model execution bound to the signed intent with one-time execution attestation, multi-process concurrency tests, Vite advisory resolved.
+
+Still open: externally anchored timestamps (RFC 3161), per-source ACLs, audit-grade DLP/redaction, TLS termination, real tokenizer evaluation, model-specific context routing, cross-node cache, browser E2E tests, SBOM/provenance, OpenTelemetry, and an externally audited policy engine.
