@@ -3,7 +3,8 @@ import { applyMigrations } from './migrate.js';
 
 const { Pool } = pg;
 const ROLE_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
-const TENANT_TABLES = ['contextodian_records', 'contextodian_intents', 'contextodian_api_keys'];
+const TENANT_TABLES = ['contextodian_records', 'contextodian_intents', 'contextodian_api_keys',
+  'contextodian_audit_events', 'contextodian_audit_heads', 'contextodian_audit_checkpoints'];
 
 // RC3: migrations run with an owner/admin connection string, never with the runtime role.
 // After applying migrations this also grants the runtime role its table privileges.
