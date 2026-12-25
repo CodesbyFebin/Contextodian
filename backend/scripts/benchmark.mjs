@@ -10,6 +10,7 @@ import { performance } from 'node:perf_hooks';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { engineerContext, countTokens } from '../src/services/context-engine.js';
 import { canonical, verifyIntentSignature } from '../src/trust/protocol.js';
+import { countTokensForModel } from '../src/services/tokenizer.js';
 
 const iterations = Number(process.argv[2] || 200);
 const percentile = (sorted, p) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
@@ -54,5 +55,11 @@ console.log(JSON.stringify({
   results,
   context_engine: { before_tokens: pack.before.tokens, after_tokens: pack.after.tokens,
     reduction_ratio: pack.ratio, token_method: pack.token_method,
-    context_matches_count: pack.after.tokens === countTokens(pack.pack.context) }
+    context_matches_count: pack.after.tokens === countTokens(pack.pack.context) },
+  // RC6: the same context counted with a real BPE tokenizer and with the byte estimate.
+  tokenizer: {
+    sample: 'Retry failed requests with exponential backoff.',
+    gpt4: countTokensForModel(pack.pack.context, 'gpt-4'),
+    estimate: countTokensForModel(pack.pack.context, 'llama3.2:1b')
+  }
 }, null, 2));

@@ -71,7 +71,7 @@ export function verifyCheckpoint(checkpoint, publicJwk) {
 //  - the hash chain of the exported events (tenant-bound v2 hashes);
 //  - that the checkpoint's seq/hash matches the exported chain (a truncated or rewritten
 //    tail no longer reaches the checkpoint).
-export function verifyAuditExport(exported, publicJwk) {
+export function verifyAuditExport(exported, publicJwk, { retained = null } = {}) {
   const checks = {};
   checks.protocol = exported?.protocol === 'contextodian/audit-export/v1';
   checks.checkpoint_signature = verifyCheckpoint(exported?.checkpoint ?? null, publicJwk);
@@ -90,6 +90,16 @@ export function verifyAuditExport(exported, publicJwk) {
   } else {
     checks.checkpoint_in_export = null;
     checks.no_tail_deletion = null;
+  }
+  if (retained) {
+    // RC6: an independently retained checkpoint. The exported log must still contain the
+    // event that checkpoint commits to, and its head must not be behind the checkpoint:
+    // a rollback to an earlier state (or a rewritten history) fails here.
+    checks.retained_checkpoint_signature = verifyCheckpoint(retained, publicJwk);
+    checks.retained_checkpoint_tenant = retained?.payload?.tenant_id === exported?.tenant_id;
+    const atSeq = events.find(e => Number(e.seq) === Number(retained?.payload?.seq));
+    checks.retained_checkpoint_in_chain = !!atSeq && atSeq.hash === retained.payload.hash;
+    checks.no_rollback = Number(exported?.head?.seq ?? 0) >= Number(retained?.payload?.seq ?? 0);
   }
   const ok = Object.values(checks).every(v => v === true || v === null);
   return { ok, checks };

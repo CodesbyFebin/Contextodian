@@ -2,6 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
 import { engineerContext } from './services/context-engine.js';
+import { countTokensForModelDetailed } from './services/tokenizer.js';
+import { createMetrics } from './metrics.js';
 import { registerTrustRoutes } from './routes/trust.js';
 import { registerOllamaRoutes } from './routes/ollama.js';
 import { requireScope, validateKeyRequest, buildApiKeyRecord } from './auth.js';
@@ -10,8 +12,14 @@ import { asyncRoute, httpError } from './http-error.js';
 export function createContextodianApp({ store, auth, keyring, config = {} }) {
   const app = express();
   app.disable('x-powered-by');
+  const metrics = createMetrics();
+  app.use(metrics.middleware());
   app.use(cors({ origin: config.frontendUrl || 'http://localhost:5173' }));
   app.use(express.json({ limit: '2mb' }));
+  // RC6 ContextTrace: Prometheus text metrics for the authenticated caller.
+  app.get('/metrics', auth.middleware(), requireScope('trust:read'), (_req, res) => {
+    res.type('text/plain; version=0.0.4').send(metrics.render());
+  });
 
   app.get('/health', (_req, res) => res.json({
     status: 'ok', version: config.version || '3.0.0-rc2',
@@ -101,6 +109,14 @@ export function createContextodianApp({ store, auth, keyring, config = {} }) {
       return items;
     });
     res.json({ results });
+  }));
+
+  // RC6: model-specific token counting (exact for known tiktoken encodings, estimate otherwise).
+  app.post('/v1/tokens/count', requireScope('context:engineer'), asyncRoute(async (req, res) => {
+    const { text, model } = req.body || {};
+    if (typeof text !== 'string' || text.length > 500000)
+      throw httpError(400, 'Valid text required (max 500k characters)');
+    res.json({ text_tokens: countTokensForModelDetailed(text, model), model: model ?? null });
   }));
 
   app.get('/v1/runs', requireScope('runs:read'), asyncRoute(async (req, res) => {

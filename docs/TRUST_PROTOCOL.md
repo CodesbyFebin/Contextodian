@@ -57,7 +57,7 @@ The recorded result is `record.execution_result = { model, prompt_hash, max_outp
 
 Per-tenant audit events are appended in the same transaction as the action they describe, in `contextodian_audit_events` (PK `tenant_id, seq`) with a head row in `contextodian_audit_heads`. `appendAudit` locks the head row (`SELECT … FOR UPDATE`), so concurrent transactions take distinct sequence numbers.
 
-v2 events hash `{ v: 2, tenant_id, id, seq, at, actor, action, subject, detail, prev_hash }` under `contextodian/audit-v2/v1`; RC4 events (no `version`) keep the v1 hash. Checkpoints are Ed25519 signatures by the server key over `{ tenant_id, seq, hash, key_id, at }` and are exported with the log for offline verification (`cli/verify-audit.mjs`). A verifier that keeps a checkpoint detects a rewritten or truncated tail.
+v2 events hash `{ v: 2, tenant_id, id, seq, at, actor, action, subject, detail, prev_hash }` under `contextodian/audit-v2/v1`; RC4 events (no `version`) keep the v1 hash. Checkpoints are Ed25519 signatures by the server key over `{ tenant_id, seq, hash, key_id, at }` and are exported with the log for offline verification (`cli/verify-audit.mjs`). A verifier that keeps a checkpoint detects a rewritten or truncated tail. Passing a checkpoint retained from an earlier run (`cli/verify-audit.mjs export.json PIN RETAINED.json`) also detects a rollback: the exported chain must still contain the checkpoint's event (`retained_checkpoint_in_chain`) and its head must not be behind it (`no_rollback`). Checkpoints verify with the key named by `key_id`, so rotation keeps old checkpoints verifiable and revocation ends it.
 
 ## Execution state machine (RC3)
 

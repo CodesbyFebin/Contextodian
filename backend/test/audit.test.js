@@ -155,3 +155,58 @@ test('signed checkpoints verify, and a truncated tail is detected against them',
     assert.match(wrongPin.stderr, /pinned fingerprint/);
   } finally { await app.close(); }
 });
+
+test('a retained checkpoint detects rollback, and rotation keeps old checkpoints verifiable', async () => {
+  const app = await startApp();
+  try {
+    await runFlow(app);
+    const checkpoint = (await app.request('/v2/audit/checkpoint', { body: {} })).data;
+    const exported = (await app.request('/v2/audit/export')).data;
+    const pin = hash('signer-key', exported.server_public_key);
+
+    // The exported log extends the independently retained checkpoint.
+    const good = verifyAuditExport(exported, exported.server_public_key, { retained: checkpoint });
+    assert.equal(good.ok, true, JSON.stringify(good.checks));
+    assert.equal(good.checks.retained_checkpoint_in_chain, true);
+    assert.equal(good.checks.no_rollback, true);
+
+    const dir = mkdtempSync(join(tmpdir(), 'contextodian-audit-'));
+    const exportFile = join(dir, 'export.json');
+    const retainedFile = join(dir, 'retained.json');
+    writeFileSync(exportFile, JSON.stringify(exported));
+    writeFileSync(retainedFile, JSON.stringify(checkpoint));
+    const run = args => new Promise(resolve => execFile(process.execPath, [verifier, ...args],
+      (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    const okRun = await run([exportFile, pin, retainedFile]);
+    assert.equal(okRun.code, 0, okRun.stderr);
+    assert.equal(JSON.parse(okRun.stdout).checks.no_rollback, true);
+
+    // Rotation: a checkpoint signed before the rotation still verifies (resolved by key_id).
+    const keyId = checkpoint.key_id;
+    await app.request('/v2/server-keys/rotate', { body: {} });
+    const afterRotation = (await app.request('/v2/audit/export')).data;
+    assert.equal(hash('signer-key', afterRotation.server_public_key), keyId);
+    assert.equal(verifyAuditExport(afterRotation, afterRotation.server_public_key,
+      { retained: checkpoint }).ok, true);
+
+    // Rollback: every event at or after the checkpoint is gone; the retained checkpoint
+    // no longer sits in the chain and the head is behind it.
+    const events = await app.store.transaction(tx => tx.auditList('default', { after: 0, limit: 1000 }));
+    for (const event of events.filter(e => e.seq >= Number(checkpoint.payload.seq)))
+      await app.store.transaction(tx => tx.remove('default', 'audit_events', event.id));
+    const rolledBack = (await app.request('/v2/audit/export')).data;
+    const bad = verifyAuditExport(rolledBack, rolledBack.server_public_key, { retained: checkpoint });
+    assert.equal(bad.checks.no_rollback, false);
+    assert.equal(bad.checks.retained_checkpoint_in_chain, false);
+    assert.equal(bad.ok, false);
+    writeFileSync(exportFile, JSON.stringify(rolledBack));
+    const badRun = await run([exportFile, pin, retainedFile]);
+    assert.notEqual(badRun.code, 0);
+
+    // Revoking the checkpoint's key makes it unverifiable.
+    await app.request('/v2/server-keys/' + keyId + '/revoke', { body: {} });
+    const afterRevoke = (await app.request('/v2/audit/export')).data;
+    assert.equal(afterRevoke.server_public_key, null);
+    assert.equal(verifyAuditExport(afterRevoke, null, { retained: checkpoint }).ok, false);
+  } finally { await app.close(); }
+});

@@ -73,6 +73,28 @@ The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, register
 
 See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Since RC1, executed receipts are **signed by the server Ed25519 key** and can be verified offline against its pinned fingerprint; VERIFIED still does **not** prove factual correctness.
 
+## Ultimate MAX RC6 — retained checkpoints, tokenization, backup and metrics
+
+### Audit: retained checkpoints, rollback detection, key rotation
+
+- `node cli/verify-audit.mjs export.json PINNED_SERVER_KEY_SHA256 [RETAINED_CHECKPOINT.json]` — pass a checkpoint you kept from an earlier run: the exported log must still contain that checkpoint's event and its head must not be behind it (`retained_checkpoint_in_chain`, `no_rollback`). A rollback or rewritten history fails.
+- Checkpoints are verified with the key that signed them (`attestation.key_id` looked up in the keyring), so a checkpoint created before a key rotation still verifies; revoking that key makes it unverifiable.
+
+### Model-specific tokenization
+
+- `backend/src/services/tokenizer.js` counts tokens with the real tiktoken BPE encoding for known OpenAI models (`gpt-4`, `gpt-4o`, …) via `js-tiktoken`, and reports `exact: true` with `method: "tiktoken:cl100k_base"` (or `o200k_base`). Any other model falls back to the UTF-8 bytes / 4 estimate with `exact: false`.
+- `POST /v1/tokens/count` (`context:engineer`) returns `{ tokens, method, exact, estimate, difference }`.
+- The benchmark script now prints the same context counted with cl100k_base and with the estimate.
+
+### Backup and restoration (PostgreSQL)
+
+- `backend/scripts/pg-backup.mjs --database-url <owner url> --out backup.json` dumps every tenant table as one JSON document with a SHA-256 checksum.
+- `backend/scripts/pg-restore.mjs --database-url <owner url> --in backup.json` refuses a backup whose checksum does not match, replaces all tables in one transaction, and leaves records, receipts, audit chain and checkpoints intact.
+
+### Metrics
+
+- `GET /metrics` (authenticated, `trust:read`) returns Prometheus text: `http_requests_total{method,route,status}`, `http_request_duration_ms_{count,sum,max}` per route and `process_uptime_seconds`. It is a local counter registry, not an OpenTelemetry SDK.
+
 ## Ultimate MAX RC5 — audit vault hardening
 
 RC5 closes the AuditVault findings from the RC4 review. Tests are in `backend/test/audit.test.js` and `backend/test/pg.test.js`.

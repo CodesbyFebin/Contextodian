@@ -14,6 +14,7 @@ import { createJsonStore } from '../src/storage/json-store.js';
 import { migrateJsonState, validateJsonState } from '../src/storage/migrate-json.js';
 import { startApp, signedIntent } from './support/fixture.mjs';
 import { appendAudit, verifyAuditChain } from '../src/audit.js';
+import { createBackup, restoreBackup, verifyBackup } from '../src/storage/pg-backup.js';
 
 // Real PostgreSQL tests. They run when DATABASE_URL (or CONTEXTODIAN_TEST_DATABASE_URL)
 // points at a disposable database; otherwise the suite reports them as skipped.
@@ -517,4 +518,76 @@ test('postgres: concurrent audit appends take distinct sequence numbers', { skip
     assert.equal((await store.transaction(tx => tx.auditHead('globex'))).seq, 1);
     assert.equal((await store.transaction(tx => tx.auditHead('acme'))).seq, 12);
   } finally { await store.close(); }
+});
+
+
+test('postgres: backup and restore reproduce the database and reject a tampered backup', { skip }, async () => {
+  await reset();
+  const dataDir = mkdtempSync(join(tmpdir(), 'contextodian-backup-'));
+  const store = await createPgStore({ connectionString });
+  const app = await startApp({ store, dataDir });
+  try {
+    const source = await app.request('/v1/sources',
+      { body: { name: 'doc', text: Array(80).fill('Retry with backoff.').join('\n') } });
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const agent = await app.request('/v2/agents',
+      { body: { name: 'backup', public_key: publicKey.export({ format: 'jwk' }) } });
+    const admitted = await app.request('/v2/intents',
+      { body: signedIntent({ agentId: agent.data.id, sourceIds: [source.data.id], privateKey }) });
+    const executed = await app.request('/v2/context', { body: { intent_id: admitted.data.id } });
+    assert.equal(executed.data.state, 'VERIFIED');
+    assert.equal((await app.request('/v2/audit/checkpoint', { body: {} })).status, 200);
+    await app.request('/v1/api-keys', { body: { tenant: 'acme', subject: 'bot', scopes: ['sources:read'] } });
+  } finally { await app.close(); }
+
+  const backup = await createBackup({ adminUrl: connectionString });
+  assert.equal(backup.protocol, 'contextodian/pg-backup/v1');
+  assert.ok(backup.counts.contextodian_records >= 2, 'records backed up');
+  assert.equal(backup.counts.contextodian_intents, 1);
+  assert.ok(backup.counts.contextodian_audit_events >= 3);
+  assert.equal(backup.counts.contextodian_audit_checkpoints, 1);
+  assert.equal(verifyBackup(backup), true);
+
+  // Simulate loss of the database contents.
+  const pool = new pg.Pool({ connectionString });
+  try {
+    await pool.query(`TRUNCATE contextodian_records, contextodian_intents, contextodian_api_keys,
+      contextodian_audit_events, contextodian_audit_heads, contextodian_audit_checkpoints`);
+  } finally { await pool.end(); }
+  const empty = await createPgStore({ connectionString });
+  assert.equal((await empty.transaction(tx => tx.list('default', 'sources'))).length, 0);
+  await empty.close();
+
+  const restored = await restoreBackup({ adminUrl: connectionString, backup });
+  assert.deepEqual(restored.restored, backup.counts);
+
+  const after = await createPgStore({ connectionString });
+  try {
+    const sources = await after.transaction(tx => tx.list('default', 'sources'));
+    assert.equal(sources.length, 1);
+    const intents = await after.transaction(tx => tx.listIntents('default'));
+    assert.equal(intents.length, 1);
+    assert.equal(intents[0].state, 'VERIFIED');
+    assert.ok(intents[0].attestation?.signature, 'signed receipt survives the restore');
+    const events = await after.transaction(tx => tx.auditList('default', { after: 0, limit: 1000 }));
+    assert.equal(verifyAuditChain(events, 'default').ok, true);
+    assert.equal((await after.transaction(tx => tx.auditListCheckpoints('default'))).length, 1);
+  } finally { await after.close(); }
+
+  // A backup whose contents no longer match its checksum is refused.
+  const tampered = structuredClone(backup);
+  tampered.tables.contextodian_records[0].doc.name = 'tampered';
+  assert.equal(verifyBackup(tampered), false);
+  await assert.rejects(restoreBackup({ adminUrl: connectionString, backup: tampered }), /checksum/);
+
+  // CLI round trip against the same database.
+  const dir = mkdtempSync(join(tmpdir(), 'contextodian-backup-cli-'));
+  const file = join(dir, 'backup.json');
+  const run = args => new Promise(resolve => execFile(process.execPath, args, { cwd: backendRoot },
+    (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+  const dumped = await run(['scripts/pg-backup.mjs', '--database-url', connectionString, '--out', file]);
+  assert.equal(dumped.code, 0, dumped.stderr);
+  const restoredCli = await run(['scripts/pg-restore.mjs', '--database-url', connectionString, '--in', file]);
+  assert.equal(restoredCli.code, 0, restoredCli.stderr);
+  assert.equal(JSON.parse(restoredCli.stdout).restored.contextodian_intents, 1);
 });
