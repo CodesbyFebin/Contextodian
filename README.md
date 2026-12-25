@@ -55,7 +55,7 @@ curl -X POST localhost:4000/v1/context \
 ```
 
 ## Security and limitations
-This is a local MVP, not independently security-audited enterprise infrastructure. Never expose a shared workspace API key in public deployments; use a proper user/OAuth auth gateway and per-user authorization first. The browser stores the key only in React component state, not localStorage. Key is transmitted to the same-origin Vite proxy. Rate limiting is process-local; persistent JSON storage is unsuitable for multiple API writers. The masking rules are not comprehensive DLP. API is bound to loopback on the Docker host, by default. No claims of guaranteed 100/100 or compliance certification.
+This is a self-hosted implementation, not independently security-audited enterprise infrastructure. The workspace API key is the full-access tenant owner: keep it server-side and mint scoped per-tenant keys for agents and services (see RC1 below). The browser stores the key only in React component state, not localStorage. Key is transmitted to the same-origin Vite proxy. Rate limiting is per key, in-process; the JSON store is single-process only, so run PostgreSQL when more than one API process writes. The masking rules are not comprehensive DLP. API is bound to loopback on the Docker host, by default. No claims of guaranteed 100/100 or compliance certification.
 
 ## Roadmap
 PostgreSQL/pgvector, hybrid retrieval, MCP connectors, local model inference (Ollama, LM Studio, WebLLM), multi-workspace roles, audit-grade tracing, tested task-success evaluation, real billing.
@@ -71,7 +71,46 @@ The Proof Gate dashboard signs a short-lived Ed25519 intent in-browser, register
 - GET /v2/receipts/:id/verify — recheck provenance and deterministic replay
 - POST /v2/models/ollama/chat — optional real Ollama integration, disabled by default
 
-See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Receipts are **not server-signed**; VERIFIED does **not** prove factual correctness.
+See docs/TRUST_PROTOCOL.md and AGENTS.md. CI must pass before merger. Since RC1, executed receipts are **signed by the server Ed25519 key** and can be verified offline against its pinned fingerprint; VERIFIED still does **not** prove factual correctness.
+
+## Ultimate MAX RC1 — production hardening
+
+RC1 adds the storage, authorization and evidence layer the trust protocol was missing. Everything below is covered by tests in `backend/test/`.
+
+### Storage: PostgreSQL or single-process JSON
+
+- Set `DATABASE_URL` to run on PostgreSQL (`backend/src/storage/pg-store.js`, schema in `backend/src/storage/migrations/001_init.sql`). Without it, the JSON file store is used (single process only).
+- Every record carries a `tenant_id`; every query filters by the authenticated tenant. Cross-tenant reads return nothing and cross-tenant writes return 404/403.
+- Writes are transactional: a request only becomes visible after the transaction commits, and a failed write rolls back. This applies to the v1 collections, the v2 trust state and API keys.
+- Replay protection is a `UNIQUE (tenant_id, agent_id, nonce)` index on `contextodian_intents`, claimed in the same transaction that stores the intent. Concurrent admissions of one nonce admit exactly one intent.
+- Intent execution locks the row (`SELECT ... FOR UPDATE`); concurrent executions of one intent run it once.
+
+### Scoped authentication
+
+- `CONTEXTODIAN_API_KEY` stays the workspace key: tenant owner, all scopes (`tenant` = `CONTEXTODIAN_TENANT`, default `default`).
+- `POST /v1/api-keys` (scope `keys:manage`) mints a per-tenant key: `{ tenant, subject, scopes }`. The key is returned once; only its SHA-256 hash is stored. `GET /v1/api-keys?tenant=...` lists metadata, `DELETE /v1/api-keys/:id` revokes.
+- Scopes: `sources:read|write`, `agents:read|write`, `marketplace:read|write`, `context:engineer`, `runs:read`, `usage:read`, `trust:agents`, `trust:admit`, `trust:execute`, `trust:read`, `keys:manage`. Missing scope returns 403.
+- Rate limiting is a per-key window (`CONTEXTODIAN_RATE_LIMIT_PER_MIN`, default 120).
+- Internal errors return `{ "error": "Internal server error" }` with status 500; exception messages are logged, never returned.
+
+### Server-signed receipts and offline verification
+
+- On first start the server generates an Ed25519 key in `DATA_DIR/server-signing-key.json` (mode 0600), or uses `CONTEXTODIAN_SERVER_SIGNING_KEY_JWK`. `key_id` is the SHA-256 fingerprint of the public JWK.
+- Executing a verified intent attaches `attestation` to the receipt: an Ed25519 signature over a canonical payload binding `key_id`, `intent_id`, `tenant_id`, state and the hash of the proof core. `proof.signed_receipt` becomes `true`.
+- `GET /v2/server-key` publishes the public JWK and `key_id` for pinning. `GET /v2/receipts/:id/verify` re-checks the attestation.
+- A receipt stays verifiable after its sources are edited or deleted: current source state is reported as `observations.current_sources_match`, not as part of validity. Execution still fails closed if a source changes between admission and execution.
+- Offline: `node cli/verify-receipt.mjs export.json AGENT_FINGERPRINT SERVER_FINGERPRINT`.
+
+### Environment
+
+| Variable | Purpose |
+| --- | --- |
+| `CONTEXTODIAN_API_KEY` | Workspace (tenant owner) key, 24+ characters |
+| `DATABASE_URL` | PostgreSQL connection string; omit for the JSON store |
+| `CONTEXTODIAN_TENANT` | Tenant owned by the workspace key (default `default`) |
+| `CONTEXTODIAN_RATE_LIMIT_PER_MIN` | Per-key requests per minute (default 120) |
+| `CONTEXTODIAN_SERVER_SIGNING_KEY_JWK` | Ed25519 private JWK for receipt signing (optional) |
+| `CONTEXTODIAN_PG_POOL_MAX` | PostgreSQL pool size (default 10) |
 
 ## Local CLI
 
@@ -94,7 +133,9 @@ Run without installing any additional CLI dependencies:
 
 - Mainline deployment is not hosted by this PR. This is a self-hosted single-workspace application, not audited multi-tenant SaaS.
 - The verified state means reproducible output and source integrity only, never truth or downstream task success.
-- Receipts are not signed by the Contextodian server or externally anchored.
+- Receipts are signed by the server key (RC1) but not externally anchored or timestamped; a database administrator can still rewrite local state. Verify against a pinned server fingerprint to detect that.
+- Multi-tenant isolation is enforced by tenant-scoped queries, not row-level security. It has not been penetration tested.
+- PostgreSQL is exercised in CI against a real postgres:16 service and in tests via `DATABASE_URL`; the JSON store remains single-process only.
 - Compression ratios are estimates using UTF-8 bytes / 4; no certified 100/100 claims.
-- Complete external validation, real-time load tests, multi-node persistence, RBAC, billing and knowledge-vector search remain roadmap items.
+- Complete external validation, real-time load tests, role-based admin UI, billing and knowledge-vector search remain roadmap items. Token counts are still UTF-8 bytes / 4 estimates, not a model tokenizer.
 

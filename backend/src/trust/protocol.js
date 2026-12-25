@@ -33,6 +33,30 @@ export function verifyIntentSignature(intent, signature, jwk) {
       createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(signature, 'base64url'));
   } catch { return false; }
 }
+// RC1: server-signed receipts. The signed payload binds the receipt to the
+// server key id, tenant, terminal state and the hash of the proof core.
+export function proofCoreOf(proof) {
+  return {intent_hash:proof?.intent_hash ?? null, pack_hash:proof?.pack_hash ?? null,
+    merkle_root:proof?.merkle_root ?? null, source_hashes:proof?.source_hashes ?? null};
+}
+export function verifyAttestation(record, serverPublicJwk) {
+  try {
+    const attestation = record?.attestation;
+    if (!attestation || attestation.protocol !== 'contextodian/receipt/v1' ||
+        attestation.alg !== 'Ed25519' || !serverPublicJwk) return false;
+    if (attestation.key_id !== hash('signer-key', serverPublicJwk)) return false;
+    const payload = attestation.payload;
+    if (!payload || payload.protocol !== 'contextodian/receipt/v1') return false;
+    if (payload.key_id !== attestation.key_id || payload.intent_id !== record.id) return false;
+    if (payload.state !== record.state) return false;
+    if ((payload.tenant_id ?? null) !== (record.tenant_id ?? null)) return false;
+    if (payload.proof_hash !== hash('proof', proofCoreOf(record.proof))) return false;
+    if (typeof attestation.signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(attestation.signature)) return false;
+    return verifySignature(null, Buffer.from('contextodian/receipt/v1\n' + canonical(payload)),
+      createPublicKey({ key: serverPublicJwk, format: 'jwk' }),
+      Buffer.from(attestation.signature, 'base64url'));
+  } catch { return false; }
+}
 const edges = { DESIRED:['SIGNED','DENIED'], SIGNED:['ADMITTED','DENIED'],
   ADMITTED:['EXECUTING','DENIED'], EXECUTING:['OBSERVED','UNVERIFIED'],
   OBSERVED:['VERIFIED','UNVERIFIED'], VERIFIED:[], UNVERIFIED:[], DENIED:[] };
@@ -57,6 +81,10 @@ export function checkEventChain(record) {
 export function createTrustEngine(db, options = {}) {
   db.trust_agents ??= []; db.intents ??= []; db.proofs ??= [];
   const maxBudget = options.maxTokens ?? 4000;
+  // options.serverSigner (optional) attests executed receipts; options.serverPublicKey
+  // verifies attestations, including those on records loaded from storage.
+  const serverSigner = options.serverSigner ?? null;
+  const serverPublicKey = options.serverPublicKey ?? serverSigner?.publicKeyJwk ?? null;
   function registerAgent({name,public_key} = {}) {
     if (typeof name !== 'string' || !name.trim() || name.length > 200) fail('Valid agent name required');
     try {
@@ -89,8 +117,8 @@ export function createTrustEngine(db, options = {}) {
     const sources = source_ids.map(id => db.sources.find(x => x.id === id));
     if (sources.some(x => !x)) fail('Unauthorized or missing context source',403);
     const snapshots = sources.map(x => ({id:x.id,text:x.text,digest:hash('source',{id:x.id,text:x.text})}));
-    const record = {id:randomUUID(),intent,signature,state:'DESIRED',snapshots,events:[],
-      admitted_at:new Date().toISOString()};
+    const record = {id:randomUUID(),tenant_id:options.tenantId ?? null,intent,signature,state:'DESIRED',
+      snapshots,events:[],admitted_at:new Date().toISOString()};
     record.events.push({state:'DESIRED',previous:null,
       hash:hash('event',{index:0,state:'DESIRED',previous:null,intent_id:record.id})});
     advance(record,'SIGNED'); advance(record,'ADMITTED'); db.intents.push(record);
@@ -105,10 +133,6 @@ export function createTrustEngine(db, options = {}) {
       signature:!!signer && verifyIntentSignature(record.intent,record.signature,signer.public_key),
       event_chain:checkEventChain(record),
       source_snapshot:record.snapshots.every(s => s.digest === hash('source',{id:s.id,text:s.text})),
-      current_sources:record.snapshots.every(s => {
-        const item=db.sources.find(x => x.id === s.id);
-        return !!item && hash('source',{id:item.id,text:item.text}) === s.digest;
-      }),
       merkle_root:merkleRoot(record.snapshots.map(x => x.digest)) === record.proof?.merkle_root,
       intent_hash:hash('intent',record.intent) === record.proof?.intent_hash,
       pack_hash:hash('pack',record.result.pack) === record.proof?.pack_hash,
@@ -120,7 +144,16 @@ export function createTrustEngine(db, options = {}) {
       nonempty:record.result.pack.key_facts.length > 0,
       state:['OBSERVED','VERIFIED','UNVERIFIED'].includes(record.state)
     };
+    // RC1: a receipt stays verifiable after its sources are deleted or edited. Current
+    // source state is reported as an observation, never as part of the receipt's validity.
+    if (record.attestation || options.requireAttestation)
+      checks.server_attestation = verifyAttestation(record, serverPublicKey);
     return {ok:Object.values(checks).every(Boolean),checks,
+      signed_receipt:!!record.attestation,
+      observations:{current_sources_match:record.snapshots.every(s => {
+        const item=db.sources.find(x => x.id === s.id);
+        return !!item && hash('source',{id:item.id,text:item.text}) === s.digest;
+      })},
       scope:'Integrity and deterministic reproduction; factual accuracy and task success not evaluated'};
   }
   function execute({intent_id} = {}) {
@@ -144,8 +177,13 @@ export function createTrustEngine(db, options = {}) {
         source_hashes:record.snapshots.map(x => ({id:x.id,hash:x.digest}))};
       advance(record,'OBSERVED');
       advance(record,verifyRecord(record).ok?'VERIFIED':'UNVERIFIED');
+      if (serverSigner) {
+        record.attestation = serverSigner.attest(record);
+        record.proof.signed_receipt = true;
+      }
       db.proofs.push({id:record.id,proof:record.proof,result:record.result});
       return {intent_id:record.id,state:record.state,proof:record.proof,
+        attestation:record.attestation ?? null,
         result:record.result,verification:verifyRecord(record),events:record.events};
     } catch(error) {
       if(record.state==='EXECUTING') advance(record,'UNVERIFIED');
@@ -156,7 +194,7 @@ export function createTrustEngine(db, options = {}) {
     const record=db.intents.find(x => x.id === id);
     if(!record) fail('Unknown intent',404);
     return {intent_id:record.id,state:record.state,verification:verifyRecord(record),
-      proof:record.proof||null,events:record.events};
+      proof:record.proof||null,attestation:record.attestation ?? null,events:record.events};
   }
   return {registerAgent,admit,execute,verify,
     listAgents:()=>db.trust_agents.map(({id,name,public_key,created_at})=>({id,name,public_key,created_at})),

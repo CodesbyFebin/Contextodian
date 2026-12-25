@@ -4,13 +4,42 @@ on:
   pull_request:
 jobs:
   backend:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
           node-version: '22'
-      - run: npm install
+      - run: npm ci
         working-directory: backend
       - run: npm test
         working-directory: backend
@@ -21,11 +50,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm install
+      - run: npm ci
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
-
   mcp:
     runs-on: ubuntu-latest
     steps:
@@ -33,22 +61,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm install
+      - run: npm ci
         working-directory: mcp-server
       - run: npm run smoke
         working-directory: mcp-server
-
-  integration:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm install
-        working-directory: backend
-      - run: node --test test/http.test.js
-        working-directory: backend
   sdk:
     runs-on: ubuntu-latest
     steps:
@@ -57,3 +73,22 @@ jobs:
         with:
           node-version: '22'
       - run: node --test packages/agent-sdk/test.mjs
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --omit=dev
+        working-directory: backend
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: backend
+      - run: npm ci --omit=dev
+        working-directory: frontend
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: frontend
+      - run: npm ci --omit=dev
+        working-directory: mcp-server
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: mcp-server

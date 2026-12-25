@@ -7,7 +7,10 @@ Mission: evidence-first, local-first context for agents.
 - Enforce explicit DESIRED, SIGNED, ADMITTED, EXECUTING, OBSERVED and VERIFIED states.
 - Fail closed if a source changes between admission and execution.
 - The v2 proof gate verifies integrity and deterministic reproducibility, NOT semantic truth.
-- Source digests and event hashes are SHA-256; receipts are not server-signed or externally anchored.
+- Source digests and event hashes are SHA-256; executed receipts are signed by the server Ed25519 key (key id = SHA-256 fingerprint of its public JWK). They are not externally anchored or timestamped.
+- A receipt proves integrity, authorization and deterministic reproduction. It never proves factual truth or task success.
+- Every stored record carries a tenant_id and every query filters by the authenticated tenant.
+- API keys are stored only as SHA-256 hashes; the plaintext is returned once at creation.
 - The 100:10 ratio is a target, not a guarantee, certification, or performance benchmark.
 - Do not invent model output, uptime, billing figures, integrations, compliance, or task success.
 - Add regression tests for every security-sensitive protocol change.

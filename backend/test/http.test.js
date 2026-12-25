@@ -20,7 +20,7 @@ test('HTTP signed-intent integration and fail-closed access',async(t)=>{
   });
   const key='integration-test-'+randomUUID();
   const child=spawn(process.execPath,['src/server.js'],{
-    cwd:root,env:{...process.env,PORT:String(port),CONTEXTODIAN_API_KEY:key,
+    cwd:root,env:{...process.env,DATABASE_URL:'',PORT:String(port),CONTEXTODIAN_API_KEY:key,
       DATA_DIR:dir,FRONTEND_URL:'http://localhost:5173'},stdio:['ignore','ignore','pipe']});
   let stderr='';child.stderr.on('data',x=>stderr+=x.toString().slice(0,1000));
   const host='http://127.0.0.1:'+port;
@@ -49,12 +49,18 @@ test('HTTP signed-intent integration and fail-closed access',async(t)=>{
       const payload = { task: 'Retry with backoff' };
       mkdirSync(temporaryPath);
       try {
-        assert.equal((await request('/v1/sources', { name: 'unsaved', text: 'text' })).status, 400);
-        assert.equal((await request(sourcePath, undefined, true, 'DELETE')).status, 400);
+        // RC1: a failed persist is a server error (500) with a generic body, never a leaked message.
+        for (const failed of [
+          await request('/v1/sources', { name: 'unsaved', text: 'text' }),
+          await request(sourcePath, undefined, true, 'DELETE'),
+          await request('/v1/context', payload),
+          await request('/v1/context/optimize', payload),
+          await request('/v1/factory/run', { tasks: [payload.task, payload.task] })
+        ]) {
+          assert.equal(failed.status, 500);
+          assert.deepEqual(failed.data, { error: 'Internal server error' });
+        }
         assert.deepEqual((await request('/v1/sources')).data, [source.data]);
-        assert.equal((await request('/v1/context', payload)).status, 400);
-        assert.equal((await request('/v1/context/optimize', payload)).status, 400);
-        assert.equal((await request('/v1/factory/run', { tasks: [payload.task, payload.task] })).status, 400);
         assert.deepEqual((await request('/v1/runs')).data, []);
         assert.equal(readFileSync(statePath, 'utf8'), before);
       } finally {
