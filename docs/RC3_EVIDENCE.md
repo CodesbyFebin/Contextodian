@@ -41,7 +41,7 @@ Base for this round: RC2 commit `f28d093`.
 - `cd backend && npm test` — 58 tests: 49 pass, 9 PostgreSQL tests skipped without `DATABASE_URL`.
 - `cd backend && DATABASE_URL=… npm test` — 58 tests, all pass (PostgreSQL 19 embedded server, Node 20.20.2 sandbox).
 - New test file `backend/test/execution-recovery.test.js` (7 tests) and two new PostgreSQL tests in `backend/test/pg.test.js`.
-- CI on the RC3 commit: backend (22, 24), postgres service (58 tests), frontend, mcp, sdk, security, docker (compose up + restart smoke), sbom.
+- CI on the final RC3 commit (run 51855184469), all nine jobs green: backend (Node 22), backend (Node 24), postgres (postgres:16 service, 58 tests), frontend, mcp, sdk, security, docker (compose up → smoke setup → `docker compose restart api` → smoke verify: both phases ok), sbom (CycloneDX artifact).
 
 ## Not done in RC3
 
