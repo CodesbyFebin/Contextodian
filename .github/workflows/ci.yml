@@ -192,7 +192,8 @@ jobs:
 
   real-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 100 cases x 2 variants = 200 model calls plus the model pull.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
