@@ -75,3 +75,14 @@ DigiCert over HTTPS; verifies its signed response using the runner's independent
 system CA bundle; and retains the response as a CI artifact. No user or
 production records are transmitted. Local external-network access is restricted.
 Latest pre-push backend suite: 79 tests, 67 passed, 12 PostgreSQL skipped.
+
+## Public TSA smoke (timestamp-live) — 2026-12-26
+
+`timestamp-live` failed on `1c9c46c` with `fetch failed` while contacting `https://timestamp.digicert.com`
+(the runner got `ECONNREFUSED`; the OpenSSL verification steps never ran). `cli/timestamp-audit.mjs`
+now reports the fetch cause and retries transient failures, and accepts a comma-separated list of TSA
+URLs. The CI job defaults to `https://timestamp.digicert.com,https://timestamp.sectigo.com,https://tsa.cesnet.cz:3162/tsa`
+(override with the repository variable `CONTEXTODIAN_TSA_URL`). On run 51869323682 (commit `feb607d`)
+DigiCert was still refused and the Sectigo TSA answered: the RFC 3161 reply verified against the
+system CA bundle and the checkpoint, and all 15 jobs passed. That is one public TSA reachable from a
+GitHub-hosted runner on that day, not a guarantee of availability.
