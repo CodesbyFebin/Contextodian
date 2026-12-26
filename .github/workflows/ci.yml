@@ -228,8 +228,11 @@ jobs:
           node-version: '22'
       - run: |
           node scripts/timestamp-live-smoke.mjs timestamp-anchor.json
-          node cli/timestamp-audit.mjs stamp timestamp-anchor.json timestamp-response.tsr /etc/ssl/certs/ca-certificates.crt https://timestamp.digicert.com
+          node cli/timestamp-audit.mjs stamp timestamp-anchor.json timestamp-response.tsr /etc/ssl/certs/ca-certificates.crt "$TSA_URL"
           node cli/timestamp-audit.mjs verify timestamp-anchor.json timestamp-response.tsr /etc/ssl/certs/ca-certificates.crt
+        env:
+          # A repository variable can point the smoke at another public TSA without a code change.
+          TSA_URL: ${{ vars.CONTEXTODIAN_TSA_URL || 'https://timestamp.digicert.com' }}
       - uses: actions/upload-artifact@v4
         with:
           name: public-tsa-smoke

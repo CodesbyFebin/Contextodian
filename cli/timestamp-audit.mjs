@@ -10,6 +10,29 @@ import { verifyCheckpoint } from '../backend/src/audit.js';
 const [mode, anchorPath, responsePath, caPath, tsaUrl] = process.argv.slice(2);
 const dir = mkdtempSync(join(tmpdir(), 'contextodian-ts-'));
 const run = args => execFileSync('openssl', args, { timeout: 15000, stdio:['ignore','pipe','pipe'] });
+// fetch() reports a network failure as "fetch failed" and hides the reason in error.cause.
+const describe = error => {
+  const cause = error?.cause;
+  const detail = cause?.code || cause?.errno || cause?.message || '';
+  return error?.message + (detail ? ' (' + detail + ')' : '');
+};
+// The public TSA is an external dependency: retry transient network and 5xx failures.
+async function fetchTsa(url, query, attempts = 3) {
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetch(url, {method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+        headers:{'content-type':'application/timestamp-query','accept':'application/timestamp-reply'},body:query});
+      if (res.ok) return res;
+      last = Error('TSA request failed: HTTP ' + res.status);
+      if (res.status < 500) break; // a 4xx is the request, not the network: do not retry
+    } catch (error) {
+      last = error;
+    }
+    if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, attempt * 2000));
+  }
+  throw last;
+}
 try {
   if (!['stamp','verify'].includes(mode) || !anchorPath || !responsePath || !caPath || (mode === 'stamp' && !tsaUrl))
     throw Error('Usage: timestamp-audit.mjs stamp|verify anchor.json response.tsr trusted-ca.pem [https://tsa.example]');
@@ -22,9 +45,9 @@ try {
     const url = new URL(tsaUrl);
     if (url.protocol !== 'https:' || url.username || url.password) throw Error('HTTPS TSA required');
     run(['ts','-query','-data',data,'-sha256','-cert','-out',query]);
-    const res = await fetch(url, {method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
-      headers:{'content-type':'application/timestamp-query','accept':'application/timestamp-reply'},body:readFileSync(query)});
-    if (!res.ok || !res.headers.get('content-type')?.toLowerCase().startsWith('application/timestamp-reply')) throw Error('TSA request failed');
+    const res = await fetchTsa(url, readFileSync(query));
+    if (!res.headers.get('content-type')?.toLowerCase().startsWith('application/timestamp-reply'))
+      throw Error('TSA request failed: unexpected content-type ' + res.headers.get('content-type'));
     const reader = res.body.getReader(); let size=0; const chunks=[];
     for (;;) { const {done,value}=await reader.read(); if(done)break; size+=value.length;
       if(size>1048576){await reader.cancel();throw Error('TSA reply too large');} chunks.push(value); }
@@ -37,5 +60,5 @@ try {
   run(['ts','-verify','-data',data,'-in',responsePath,'-CAfile',caPath]);
   console.log(run(['ts','-reply','-in',responsePath,'-text']).toString());
 } catch (error) {
-  console.error('Timestamp verification failed:', error.message); process.exitCode=1;
+  console.error('Timestamp verification failed:', describe(error)); process.exitCode=1;
 } finally { rmSync(dir,{recursive:true,force:true}); }
