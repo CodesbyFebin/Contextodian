@@ -5,3 +5,6 @@ data/
 *.log
 .DS_Store
 coverage/
+playwright-report/
+test-results/
+build-evidence/
