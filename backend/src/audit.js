@@ -103,21 +103,32 @@ export function verifyAuditExport(exported, publicJwk, { retained } = {}) {
       head_matches: full && validHead(exported.head) && exported.head.seq === events.length &&
         exported.head.hash === (events.at(-1)?.hash ?? AUDIT_GENESIS)
     };
+    let anchors = 0;
     if (retained !== undefined && retained !== null) {
-      if (retained.protocol === CHECKPOINT_PROTOCOL) retained = {checkpoint:retained,public_key:publicJwk,pin:hash('signer-key',publicJwk)};
-      // Trust the locally retained checkpoint and its independently pinned key,
-      // not a key or floor selected by the server being audited.
-      checks.retained_signature = verifyCheckpoint(retained?.checkpoint, retained?.public_key);
-      checks.retained_pin = digestShape(retained?.pin) &&
-        hash('signer-key', retained.public_key) === retained.pin;
-      checks.retained_prefix = full && checkpointInChain(retained?.checkpoint, tenant, events);
+      // One anchor or several. Trust the locally retained checkpoints and their
+      // independently pinned keys, not a key or floor selected by the server being audited.
+      const list = (Array.isArray(retained) ? retained : [retained]).map(anchor =>
+        anchor?.protocol === CHECKPOINT_PROTOCOL
+          ? { checkpoint: anchor, public_key: publicJwk, pin: hash('signer-key', publicJwk) } : anchor);
+      anchors = list.length;
+      checks.retained_signature = anchors > 0 && list.every(a => verifyCheckpoint(a?.checkpoint, a?.public_key));
+      checks.retained_pin = anchors > 0 && list.every(a => digestShape(a?.pin) &&
+        hash('signer-key', a.public_key) === a.pin);
+      checks.retained_prefix = full && anchors > 0 && list.every(a => checkpointInChain(a?.checkpoint, tenant, events));
       checks.retained_checkpoint_in_chain = checks.retained_prefix;
-      checks.no_rollback = full && validHead(retained?.checkpoint?.payload) && events.length >= retained.checkpoint.payload.seq;
-      checks.no_checkpoint_rollback = validHead(checkpoint?.payload) && validHead(retained?.checkpoint?.payload) &&
-        checkpoint.payload.seq >= retained.checkpoint.payload.seq;
+      checks.no_rollback = full && anchors > 0 &&
+        list.every(a => validHead(a?.checkpoint?.payload) && events.length >= a.checkpoint.payload.seq);
+      checks.no_checkpoint_rollback = anchors > 0 && list.every(a =>
+        validHead(checkpoint?.payload) && validHead(a?.checkpoint?.payload) &&
+        checkpoint.payload.seq >= a.checkpoint.payload.seq);
+      // RC7: two retained anchors that commit to different hashes at the same sequence
+      // number are evidence of equivocation: the server showed two different histories.
+      checks.no_equivocation = anchors > 0 && list.every(a => list.every(b =>
+        a?.checkpoint?.payload?.seq !== b?.checkpoint?.payload?.seq ||
+        a?.checkpoint?.payload?.hash === b?.checkpoint?.payload?.hash));
     }
     const ok = Object.values(checks).every(v => v === true || v === null);
-    return { ok, rollback_protected: ok && retained !== undefined && retained !== null, checks };
+    return { ok, rollback_protected: ok && retained !== undefined && retained !== null, anchors, checks };
   } catch {
     return { ok: false, rollback_protected: false, checks: { malformed_export: true } };
   }
