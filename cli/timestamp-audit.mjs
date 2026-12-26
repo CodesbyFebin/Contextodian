@@ -42,10 +42,22 @@ try {
   const data = join(dir,'checkpoint'), query = join(dir,'query.tsq');
   writeFileSync(data, 'contextodian/audit-timestamp/v1\n'+canonical(anchor.checkpoint));
   if (mode === 'stamp') {
-    const url = new URL(tsaUrl);
-    if (url.protocol !== 'https:' || url.username || url.password) throw Error('HTTPS TSA required');
+    // tsaUrl may list several comma-separated public TSAs: the first reachable one that
+    // returns a valid RFC 3161 reply is used. A public TSA is an external dependency.
+    const candidates = tsaUrl.split(',').map(x => x.trim()).filter(Boolean).map(value => {
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || url.username || url.password) throw Error('HTTPS TSA required: ' + value);
+      return url;
+    });
+    if (!candidates.length) throw Error('At least one HTTPS TSA URL is required');
     run(['ts','-query','-data',data,'-sha256','-cert','-out',query]);
-    const res = await fetchTsa(url, readFileSync(query));
+    const queryBytes = readFileSync(query);
+    let res, lastError;
+    for (const url of candidates) {
+      try { res = await fetchTsa(url, queryBytes); break; }
+      catch (error) { lastError = error; console.error('TSA unreachable:', url.origin + url.pathname, describe(error)); }
+    }
+    if (!res) throw lastError;
     if (!res.headers.get('content-type')?.toLowerCase().startsWith('application/timestamp-reply'))
       throw Error('TSA request failed: unexpected content-type ' + res.headers.get('content-type'));
     const reader = res.body.getReader(); let size=0; const chunks=[];

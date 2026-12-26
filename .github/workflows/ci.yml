@@ -232,7 +232,8 @@ jobs:
           node cli/timestamp-audit.mjs verify timestamp-anchor.json timestamp-response.tsr /etc/ssl/certs/ca-certificates.crt
         env:
           # A repository variable can point the smoke at another public TSA without a code change.
-          TSA_URL: ${{ vars.CONTEXTODIAN_TSA_URL || 'https://timestamp.digicert.com' }}
+          # Comma-separated fallbacks; override with the repository variable if needed.
+          TSA_URL: ${{ vars.CONTEXTODIAN_TSA_URL || 'https://timestamp.digicert.com,https://timestamp.sectigo.com,https://tsa.cesnet.cz:3162/tsa' }}
       - uses: actions/upload-artifact@v4
         with:
           name: public-tsa-smoke
